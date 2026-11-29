@@ -895,6 +895,7 @@ struct MainView: View {
     @ObservedObject private var updater = AppUpdater.shared
     @EnvironmentObject var store: AliasStore
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.colorScheme) private var colorScheme
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var quickAddress = ""
     @State private var quickKind: RecordKind = .ssh
@@ -1103,7 +1104,7 @@ struct MainView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Image(nsImage: HubWordmark.sidebarImage())
+                        Image(nsImage: HubWordmark.sidebarImage(isDark: colorScheme == .dark))
                             .resizable()
                             .frame(width: HubWordmark.sidebarWidth, height: HubWordmark.sidebarHeight)
                             .accessibilityLabel("SSH Hub")
