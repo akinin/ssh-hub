@@ -220,8 +220,7 @@ zsh ./Scripts/build-universal.sh "$build_dir" "$sdk_dir"
 cp "$build_dir/stream/FFmpeg-LICENSE.txt" "$app_dir/Contents/Resources/FFmpeg-LICENSE.txt"
 tar -czf "$app_dir/Contents/Resources/SSHStream-source-and-relink.tar.gz" \
     -C "$PWD" Helpers/Stream Scripts/build-stream.sh \
-    -C "$build_dir/stream" ffmpeg-9.0.3.tar.xz SSHStream-arm64.o SSHStream-x86_64.o FFmpeg-GPLv3.txt \
-    -C "${SSH_HUB_RDP_CACHE:-$build_dir/rdp}" openssl-3.6.4.tar.gz
+    -C "$build_dir/stream" ffmpeg-9.0.3.tar.xz SSHStream-arm64.o SSHStream-x86_64.o FFmpeg-GPLv3.txt
 cp Resources/Info.plist "$app_dir/Contents/Info.plist"
 rm -f "$app_dir/Contents/Resources/SSHHub-CodeSigning.cer"
 swiftc -module-cache-path "$build_dir/module-cache" Sources/SSHHub/HubWordmark.swift Tools/Icon.swift -o "$build_dir/make-icon" -framework AppKit

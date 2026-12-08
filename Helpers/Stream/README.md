@@ -7,10 +7,12 @@ Only the parent application handles the saved video credentials.
 
 The helper uses FFmpeg 9.0.3 under the GNU LGPL version 3 and OpenSSL 3.6.4
 under Apache-2.0. `FFmpeg.patch` restricts RTSP redirects to the same origin
-and checks the exact TLS certificate selected by the app. The original source
-archives, helper source, patch, build script and linkable objects for both
-architectures ship in `SSHStream-source-and-relink.tar.gz`. See FFmpeg's
-LGPL and GPL notices and OpenSSL's license in the archives or app resources.
+and checks the exact TLS certificate selected by the app. The FFmpeg source
+archive, helper source, patch, build script and linkable objects for both
+architectures ship in `SSHStream-source-and-relink.tar.gz`. See the LGPL,
+GPL and OpenSSL notices in the archive and app resources.
+Get the [OpenSSL 3.6.4 source](https://github.com/openssl/openssl/releases/download/openssl-3.6.4/openssl-3.6.4.tar.gz)
+with SHA-256 `9bffaa1ad1e07b354c21bd3324ec02fa15579f45a7d0494b3e74bc449b7333ef`.
 You may modify and relink the helper, including reverse engineering it to
 debug changes to the LGPL libraries.
 
