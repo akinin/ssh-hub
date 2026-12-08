@@ -6,11 +6,13 @@ import json
 from pathlib import Path
 import secrets
 import sqlite3
+import struct
 import tempfile
 import threading
 import time
 import unittest
 import uuid
+import zlib
 from unittest.mock import patch
 
 from accounts import Accounts, AuthError
@@ -54,10 +56,14 @@ class DashboardTests(unittest.TestCase):
         return self.request('/api/v1/rpc', {'protocol':1,'op':op,'vault':self.alice['vault'],**values}, self.alice_token)
 
     def test_static_assets_csp_no_signup_and_scoped_dashboard(self):
-        for path, mime in [('/', 'text/html'),('/assets/app.js','text/javascript'),('/assets/app.css','text/css')]:
+        for path, mime in [('/', 'text/html'),('/assets/app.js','text/javascript'),('/assets/app.css','text/css'),
+                           ('/assets/brand-dark.png', 'image/png'), ('/assets/brand-light.png', 'image/png'),
+                           ('/assets/brand-icon.png', 'image/png')]:
             status, body, headers = self.request(path, raw=True)
             self.assertEqual(status, 200); self.assertIn(mime, headers['Content-Type'])
             self.assertNotIn('unsafe-inline', headers['Content-Security-Policy'])
+            if mime == 'image/png':
+                self.assertTrue(body.startswith(b'\x89PNG\r\n\x1a\n'))
         self.assertEqual(self.request('/assets/../accounts.py')[0], 401)
         self.assertEqual(self.request('/api/admin/dashboard')[0], 401)
         self.assertEqual(self.request('/api/admin/dashboard', token=self.alice_token)[0], 403)
@@ -86,6 +92,51 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn('opaque-owned',json.dumps(own)); self.assertNotIn('opaque-manifest',json.dumps(own))
         self.assertEqual({e['action'] for e in own['activity']} & {'sync_push','sync_pull','sync_error'}, {'sync_push','sync_pull','sync_error'})
         self.assertTrue(next(d for d in own['devices'] if d['current'])['lastSync'])
+
+    def test_native_avatar_is_scoped_and_browser_can_only_display(self):
+        def chunk(name, body):
+            return struct.pack('!I', len(body)) + name + body + struct.pack('!I', zlib.crc32(name + body))
+        header = chunk(b'IHDR', struct.pack('!IIBBBBB', 1, 1, 8, 2, 0, 0, 0))
+        data = chunk(b'IDAT', zlib.compress(b'\x00\x10\x20\x30'))
+        end = chunk(b'IEND', b'')
+        signature = b'\x89PNG\r\n\x1a\n'
+        encoded = base64.b64encode(signature + header + chunk(b'tEXt', b'Title\x00Owned fixture') + data + end).decode()
+        expected = signature + header + data + end
+        path = '/api/v1/avatar/' + self.alice['id']
+        status, result, _ = self.request('/api/v1/avatar', {'png': encoded}, self.alice_token)
+        self.assertEqual(status, 200)
+        tag = result['avatarTag']
+        self.assertEqual(tag, hashlib.sha256(expected).hexdigest())
+        self.assertEqual(self.request('/api/v1/me', token=self.alice_token)[1]['avatarTag'], tag)
+        self.assertEqual(self.dashboard(admin=True)['users'][0]['avatarTag'], tag)
+        self.assertEqual(base64.b64decode(self.request('/api/v1/avatar', token=self.alice_token)[1]['png']), expected)
+        self.assertEqual(self.request(path, token=self.bob_token)[0], 404)
+        self.assertEqual(self.request(path, raw=True)[0], 401)
+        status, body, headers = self.request(path + '?v=' + tag, token=self.owner_token, raw=True)
+        self.assertEqual((status, body, headers['Content-Type']), (200, expected, 'image/png'))
+        self.assertEqual(self.request('/api/v1/avatar', {'png': encoded, 'userId': self.bob['id']}, self.alice_token)[0], 400)
+        self.assertEqual(self.request('/api/v1/avatar', {'png': base64.b64encode(b'<svg></svg>').decode()}, self.alice_token)[0], 400)
+        cookie = {'Cookie':'ssh_hub_session='+self.alice_token}
+        csrf = self.request('/api/v1/me', headers=cookie)[1]['csrf']
+        self.assertEqual(self.request('/api/v1/avatar', {'png': None},
+                                      headers={**cookie, 'Origin':self.server.origin,'X-SSH-Hub-CSRF':csrf})[0], 403)
+        self.assertEqual(self.request('/api/v1/avatar', {'png': None}, self.alice_token)[0], 200)
+        self.assertIsNone(self.request('/api/v1/me', token=self.alice_token)[1]['avatarTag'])
+
+    def test_native_device_metadata_updates_existing_session(self):
+        headers = {'X-SSH-Hub-Local-IP':'192.168.18.25','X-SSH-Hub-App-Version':'3.26.1'}
+        status, _, _ = self.request('/api/v1/me', token=self.alice_token, headers=headers)
+        self.assertEqual(status, 200)
+        device = next(d for d in self.dashboard(self.alice_token)['devices'] if d['current'])
+        self.assertEqual((device['localIP'], device['ip'], device['version'], device['platform']),
+                         ('192.168.18.25', '127.0.0.1', '3.26.1', 'macOS'))
+        self.request('/api/v1/me', token=self.owner_token, headers=headers)
+        web = next(d for d in self.dashboard()['devices'] if d['current'])
+        self.assertEqual((web['kind'], web['localIP'], web['version']), ('web', '', ''))
+        invalid = {'X-SSH-Hub-Local-IP':'127.0.0.1','X-SSH-Hub-App-Version':'3.26.2'}
+        self.assertEqual(self.request('/api/v1/me', token=self.alice_token, headers=invalid)[0], 200)
+        device = next(d for d in self.dashboard(self.alice_token)['devices'] if d['current'])
+        self.assertEqual((device['localIP'], device['version']), ('', '3.26.2'))
 
     def test_device_grouping_rename_revocation_and_other_user_isolation(self):
         stable = str(uuid.uuid4())

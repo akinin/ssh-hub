@@ -297,17 +297,47 @@ enum RecordKind: String, Codable, CaseIterable, Identifiable {
     func streamURL(_ text: String) -> URL? {
         guard isStream, !text.isEmpty, text.utf8.count <= 2048,
               !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-              !text.contains(where: \.isWhitespace), let parts = URLComponents(string: text),
+              !text.contains(where: \.isWhitespace), var parts = URLComponents(string: text),
               parts.scheme?.lowercased() == rawValue, parts.host?.isEmpty == false,
               parts.user == nil, parts.password == nil, parts.fragment == nil,
               parts.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        parts.scheme = rawValue
         return parts.url
     }
 
-    func streamPlayerArguments(_ text: String) -> [String]? {
+    func streamPlaybackURL(_ text: String, username: String? = nil, password: String = "") -> URL? {
+        guard let address = streamURL(text) else { return nil }
+        guard let username else { return address }
+        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        guard !username.isEmpty, !username.contains(":"),
+              !username.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !password.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let user = username.addingPercentEncoding(withAllowedCharacters: unreserved),
+              let secret = password.addingPercentEncoding(withAllowedCharacters: unreserved),
+              user.utf8.count + 1 + secret.utf8.count < 128,
+              var parts = URLComponents(url: address, resolvingAgainstBaseURL: false) else { return nil }
+        parts.percentEncodedUser = user
+        parts.percentEncodedPassword = secret
+        parts.scheme = rawValue
+        return parts.url
+    }
+
+    func streamPlayerArguments(_ text: String, trustedLeaf: URL? = nil, certificateName: String? = nil) -> [String]? {
         guard let stream = streamURL(text) else { return nil }
-        let transport = self == .rtsps ? ["--mpv-tls-verify=yes", "--mpv-rtsp-transport=tcp"] : []
-        return transport + [stream.absoluteString]
+        var args = ["--mpv-demuxer-lavf-format=rtsp", "--mpv-rtsp-transport=tcp", "--mpv-ytdl=no"]
+        if self == .rtsps {
+            args.append("--mpv-tls-verify=yes")
+            var tls = "tls_verify=1,timeout=5000000"
+            if let trustedLeaf {
+                guard trustedLeaf.isFileURL, !trustedLeaf.path.contains(",") else { return nil }
+                tls += ",ca_file=" + trustedLeaf.path
+                if let certificateName, SSHConfig.matches(certificateName, "^[A-Za-z0-9][A-Za-z0-9.\\-]{0,252}$") {
+                    tls += ",verifyhost=" + certificateName
+                }
+            }
+            args.append("--mpv-demuxer-lavf-o=" + tls)
+        }
+        return args + [stream.absoluteString]
     }
 }
 
@@ -340,6 +370,7 @@ struct ConnectionSettings: Codable, Equatable {
     var certificateAuthority = ""
     var wireGuardID: UUID? = nil
     var tunnel: RecordTunnelSettings? = nil
+    var streamAuthentication: Bool? = nil
     var webAutoLogin: Bool? = nil
     var webLoginSelectors: WebLoginSelectors? = nil
     var rdpClipboard: Bool? = nil

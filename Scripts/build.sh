@@ -181,6 +181,8 @@ swiftc -parse-as-library -swift-version 5 -sdk "$sdk_dir" -module-cache-path "$b
 "$build_dir/wireguard-tests" "$build_dir/SSHWG"
 clang -arch "$native_arch" -mmacosx-version-min=14.0 -isysroot "$sdk_dir" -O2 Helpers/TelnetHelper.c -o "$app_dir/Contents/MacOS/SSHTelnet"
 zsh Scripts/build-rdp.sh "${SSH_HUB_RDP_CACHE:-$build_dir/rdp}" "$app_dir/Contents/MacOS/SSHRDP" "$sdk_dir" "$build_dir/rdp-fixture"
+zsh Scripts/build-stream.sh "$build_dir/stream" "$app_dir/Contents/MacOS/SSHStream" "$sdk_dir" "${SSH_HUB_RDP_CACHE:-$build_dir/rdp}/$native_arch/openssl-3.6.4"
+python3 Tests/StreamIntegrationTests.py "$app_dir/Contents/MacOS/SSHStream"
 cp "${SSH_HUB_RDP_CACHE:-$build_dir/rdp}/$native_arch/freerdp-3.32.2/LICENSE" "$app_dir/Contents/Resources/FreeRDP-LICENSE.txt"
 cp "${SSH_HUB_RDP_CACHE:-$build_dir/rdp}/$native_arch/openssl-3.6.4/LICENSE.txt" "$app_dir/Contents/Resources/OpenSSL-LICENSE.txt"
 swiftc -parse-as-library -swift-version 5 -O -sdk "$sdk_dir" -target "$native_arch-apple-macosx14.0" -module-cache-path "$build_dir/module-cache" Sources/SSHHub/ReleaseUpdate.swift Helpers/UpdateHelper.swift -o "$app_dir/Contents/MacOS/SSHUpdate"
@@ -215,6 +217,11 @@ ditto --norsrc --noextattr "$bin_dir/SwiftTerm_SwiftTerm.bundle" "$app_dir/Conte
 cp Vendor/SwiftTerm/LICENSE "$app_dir/Contents/Resources/SwiftTerm-LICENSE.txt"
 
 zsh ./Scripts/build-universal.sh "$build_dir" "$sdk_dir"
+cp "$build_dir/stream/FFmpeg-LICENSE.txt" "$app_dir/Contents/Resources/FFmpeg-LICENSE.txt"
+tar -czf "$app_dir/Contents/Resources/SSHStream-source-and-relink.tar.gz" \
+    -C "$PWD" Helpers/Stream Scripts/build-stream.sh \
+    -C "$build_dir/stream" ffmpeg-9.0.3.tar.xz SSHStream-arm64.o SSHStream-x86_64.o FFmpeg-GPLv3.txt \
+    -C "${SSH_HUB_RDP_CACHE:-$build_dir/rdp}" openssl-3.6.4.tar.gz
 cp Resources/Info.plist "$app_dir/Contents/Info.plist"
 rm -f "$app_dir/Contents/Resources/SSHHub-CodeSigning.cer"
 swiftc -module-cache-path "$build_dir/module-cache" Sources/SSHHub/HubWordmark.swift Tools/Icon.swift -o "$build_dir/make-icon" -framework AppKit

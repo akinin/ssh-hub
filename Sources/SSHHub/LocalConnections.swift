@@ -98,7 +98,10 @@ struct LocalConnectionRecord: Codable, Identifiable, Equatable {
         if kind == .ssh { return draft.validation(existing: []) }
         if kind.isStream {
             guard kind.streamURL(website) != nil else { return "Укажи адрес потока \(kind.rawValue):// без логина и пароля." }
-            guard transport?.tunnel == nil else { return "Поток открывается в медиаплеере. SSH-туннели для этого типа записи недоступны." }
+            guard transport?.tunnel == nil else { return "SSH-туннели для видеопотоков недоступны." }
+            if transport?.streamAuthentication == true, kind.streamPlaybackURL(website, username: user) == nil {
+                return "Укажи логин видеопотока без двоеточий и управляющих символов."
+            }
             return nil
         }
         if kind.isWeb || kind == .webdav, !Self.validWebsite(website) { return "Укажи полный адрес: https://example.com." }

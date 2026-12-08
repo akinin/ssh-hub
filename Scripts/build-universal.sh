@@ -28,6 +28,7 @@ export CARGO_TARGET_DIR="$build_dir/kdbx-target"
 cargo build --locked --release --target "$rust_target" --manifest-path KDBXHelper/Cargo.toml
 cp "$CARGO_TARGET_DIR/$rust_target/release/ssh-hub-kdbx" "$slice/SSHKDBX"
 SSH_HUB_ARCH="$other" zsh Scripts/build-rdp.sh "${SSH_HUB_RDP_CACHE:-$build_dir/rdp}" "$slice/SSHRDP" "$sdk"
+SSH_HUB_ARCH="$other" zsh Scripts/build-stream.sh "$build_dir/stream" "$slice/SSHStream" "$sdk" "${SSH_HUB_RDP_CACHE:-$build_dir/rdp}/$other/openssl-3.6.4"
 clang -arch "$other" -mmacosx-version-min=14.0 -isysroot "$sdk" -O2 Helpers/TelnetHelper.c -o "$slice/SSHTelnet"
 common=(-swift-version 5 -O -sdk "$sdk" -target "$other-apple-macosx14.0" -module-cache-path "$build_dir/module-cache")
 swiftc -parse-as-library "${common[@]}" Sources/SSHHub/ReleaseUpdate.swift Helpers/UpdateHelper.swift -o "$slice/SSHUpdate"

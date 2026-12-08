@@ -16,8 +16,10 @@ final class VaultCloudRequest: NSObject, URLSessionDataDelegate, @unchecked Send
     private var cancelled = false
     private var oversized = false
     func cancel() { mutex.lock(); cancelled = true; let task = task; mutex.unlock(); task?.cancel() }
-    func run(url: URL, token: String?, data: Data?, timeout: TimeInterval = 60) async throws -> Data {
-        try await withTaskCancellationHandler(operation: {
+    func run(url: URL, token: String?, data: Data?, timeout: TimeInterval = 60, reportDevice: Bool = false) async throws -> Data {
+        let localIP = reportDevice ? RecordLocalNetwork.available().first { $0.interface.hasPrefix("en") }?.address : nil
+        let version = reportDevice ? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String : nil
+        return try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 mutex.lock(); defer { mutex.unlock() }
@@ -33,6 +35,10 @@ final class VaultCloudRequest: NSObject, URLSessionDataDelegate, @unchecked Send
                     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 }
                 request.setValue("application/json", forHTTPHeaderField: "Accept")
+                if let version {
+                    request.setValue(version, forHTTPHeaderField: "X-SSH-Hub-App-Version")
+                    if let localIP { request.setValue(localIP, forHTTPHeaderField: "X-SSH-Hub-Local-IP") }
+                }
                 if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
                 let task = session.dataTask(with: request); self.task = task; task.resume()
             }
@@ -58,8 +64,12 @@ final class VaultCloudRequest: NSObject, URLSessionDataDelegate, @unchecked Send
         else if error != nil { continuation.resume(throwing: VaultError.message("Не удалось подключиться по HTTPS. Проверь сеть/VPN, DNS и сертификат сервера.")) }
         else if status == 401,
                 let response = (try? JSONSerialization.jsonObject(with: output)) as? [String: Any],
-                response["error"] as? String == "unauthorized" {
-            continuation.resume(throwing: VaultCloudAuthenticationRequired())
+                let code = response["error"] as? String {
+            switch code {
+            case "unauthorized": continuation.resume(throwing: VaultCloudAuthenticationRequired())
+            case "invalid_credentials": continuation.resume(throwing: VaultError.message("Сервер отклонил логин или облачный пароль."))
+            default: continuation.resume(throwing: VaultError.message("Сервер отклонил действие (HTTP 401)."))
+            }
         }
         else if status == 429 { continuation.resume(throwing: VaultError.message("Слишком много попыток. Повтори вход позже.")) }
         else if !(200...299).contains(status) { continuation.resume(throwing: VaultError.message("Сервер отклонил действие (HTTP \(status)).")) }

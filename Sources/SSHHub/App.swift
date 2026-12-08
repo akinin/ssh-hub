@@ -515,28 +515,7 @@ import ConsoleSupport
         } catch { self.error = error.localizedDescription }
     }
     func connect(_ entry: SSHAlias, newSession: Bool = false) {
-        if let kind = entry.recordKind, kind.isStream {
-            guard !endingWorkspace, !AppAccess.shared.locked else { return }
-            guard let arguments = entry.website.flatMap(kind.streamPlayerArguments) else { error = "Некорректный адрес видеопотока."; return }
-            let workspace = NSWorkspace.shared
-            guard let player = workspace.urlForApplication(withBundleIdentifier: "com.colliderli.iina") else {
-                error = "Для открытия \(kind.title) установи IINA."; return
-            }
-            if !entry.isQuickConnection { selected = entry.id }
-            let launch = NSWorkspace.OpenConfiguration()
-            launch.createsNewApplicationInstance = true
-            launch.arguments = arguments
-            workspace.openApplication(at: player, configuration: launch) { [weak self] _, failure in
-                Task { @MainActor in
-                    guard let self, !self.endingWorkspace, !AppAccess.shared.locked else { return }
-                    if failure != nil { self.error = "Не удалось открыть поток в IINA."; return }
-                    if !entry.isQuickConnection, let historyKind = ConnectionKind(rawValue: kind.rawValue) {
-                        self.recordConnection(entry, kind: historyKind)
-                    }
-                }
-            }
-            return
-        }
+        if entry.recordKind?.isStream == true, endingWorkspace || AppAccess.shared.locked { return }
         if let kind = entry.recordKind, kind.isSession && kind != .ssh && kind != .serial {
             selected = entry.id
             if kind.isConsole {
@@ -562,6 +541,91 @@ import ConsoleSupport
         recordConnection(entry, kind: .ssh)
         for window in NSApplication.shared.windows where window.identifier?.rawValue == "main" || window.title == "SSH Hub" { window.makeKeyAndOrderFront(nil) }
         NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+    func openStreamExternally(_ entry: SSHAlias) {
+        guard let kind = entry.recordKind, kind.isStream, entry.transport?.streamAuthentication != true,
+              !endingWorkspace, !AppAccess.shared.locked else { return }
+        guard let address = entry.website, kind.streamURL(address) != nil,
+              let target = entry.availabilityEndpoint, entry.transport?.tunnel == nil else {
+            error = "Некорректный адрес видеопотока."; return
+        }
+        let workspace = NSWorkspace.shared
+        guard let player = workspace.urlForApplication(withBundleIdentifier: "com.colliderli.iina") else {
+            error = "Для открытия \(kind.title) установи IINA."; return
+        }
+        if !entry.isQuickConnection { selected = entry.id }
+        let job = UUID(), access = AppAccess.shared.authorizationRevision
+        launchTasks[job] = Task {
+            defer { launchTasks[job] = nil }
+            var certificateFile: URL?
+            do {
+                var name: String?
+                if kind == .rtsps {
+                    let inspector = TLSInspector()
+                    _ = try await inspector.inspect(host: target.host, port: Int(target.port))
+                    try Task.checkCancellation()
+                    guard !endingWorkspace, !AppAccess.shared.locked, AppAccess.shared.authorizationRevision == access else { return }
+                    guard let certificate = inspector.snapshot else { throw ConfigError.message("Сервер RTSPS не предоставил сертификат.") }
+                    if !certificate.trusted {
+                        guard let der = certificate.peerDER, !certificate.fingerprint.isEmpty,
+                              certificate.expires.map({ $0 > Date() }) == true else {
+                            throw ConfigError.message("Сертификат RTSPS истёк или его срок не удалось проверить.")
+                        }
+                        let trustKey = "rtsps.trust." + entry.favoriteID + "." + target.host.lowercased() + ":" + String(target.port)
+                        let expected = entry.isQuickConnection ? nil : HubPreferences.shared.string(forKey: trustKey)
+                        if expected != certificate.fingerprint {
+                            let prompt = NSAlert()
+                            prompt.messageText = expected == nil ? "Проверь сертификат RTSPS" : "Сертификат RTSPS изменился"
+                            prompt.informativeText = "\(target.host):\(target.port) · \(certificate.subject)\n\nSHA-256\n\(certificate.fingerprint)\n\nСверь отпечаток с сертификатом видеосервера."
+                            prompt.addButton(withTitle: "Отмена")
+                            prompt.addButton(withTitle: entry.isQuickConnection ? "Доверять для этого запуска" : "Доверять для этой записи")
+                            guard prompt.runModal() == .alertSecondButtonReturn,
+                                  !endingWorkspace, !AppAccess.shared.locked, AppAccess.shared.authorizationRevision == access else { return }
+                            if !entry.isQuickConnection { HubPreferences.shared.set(certificate.fingerprint, forKey: trustKey) }
+                        }
+                        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-hub-rtsps-" + UUID().uuidString)
+                        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                        let file = directory.appendingPathComponent("certificate.pem")
+                        certificateFile = file
+                        let encoded = der.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
+                        try ("-----BEGIN CERTIFICATE-----\n" + encoded + "\n-----END CERTIFICATE-----\n").write(to: file, atomically: true, encoding: .utf8)
+                        name = certificate.commonName
+                    }
+                }
+                try Task.checkCancellation()
+                guard !endingWorkspace, !AppAccess.shared.locked, AppAccess.shared.authorizationRevision == access,
+                      let arguments = kind.streamPlayerArguments(address, trustedLeaf: certificateFile, certificateName: name) else {
+                    if let certificateFile { try? FileManager.default.removeItem(at: certificateFile.deletingLastPathComponent()) }
+                    return
+                }
+                let launch = NSWorkspace.OpenConfiguration()
+                launch.createsNewApplicationInstance = true
+                launch.arguments = arguments
+                let temporary = certificateFile?.deletingLastPathComponent()
+                workspace.openApplication(at: player, configuration: launch) { [weak self] launchedPlayer, failure in
+                    if let temporary {
+                        Task { @MainActor in
+                            while !Task.isCancelled, launchedPlayer?.isTerminated == false {
+                                try? await Task.sleep(for: .seconds(15))
+                            }
+                            try? FileManager.default.removeItem(at: temporary)
+                        }
+                    }
+                    Task { @MainActor in
+                        guard let self, !self.endingWorkspace, !AppAccess.shared.locked, AppAccess.shared.authorizationRevision == access else { return }
+                        if failure != nil { self.error = "Не удалось открыть поток в IINA."; return }
+                        if !entry.isQuickConnection, let historyKind = ConnectionKind(rawValue: kind.rawValue) {
+                            self.recordConnection(entry, kind: historyKind)
+                        }
+                    }
+                }
+            } catch {
+                if let certificateFile { try? FileManager.default.removeItem(at: certificateFile.deletingLastPathComponent()) }
+                if !Task.isCancelled, !endingWorkspace, !AppAccess.shared.locked, AppAccess.shared.authorizationRevision == access {
+                    self.error = error.localizedDescription
+                }
+            }
+        }
     }
     func connectExternally(_ entry: SSHAlias) {
         guard entry.canSSH else { return }

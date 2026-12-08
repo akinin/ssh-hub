@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 struct VaultSettingsView: View {
     @EnvironmentObject var store: AliasStore
@@ -10,7 +11,15 @@ struct VaultSettingsView: View {
         Group {
             Section("Синхронизация") {
                 if let session = model.activeCloudSession {
-                    Label("Выполнен вход: " + session.username, systemImage: "person.crop.circle.badge.checkmark")
+                    HStack(spacing: 10) {
+                        CloudAvatarIcon(image: model.cloudAvatar, size: 32)
+                        Text("Выполнен вход: " + session.username)
+                        Spacer()
+                        Button(model.cloudAvatar == nil ? "Загрузить аватар…" : "Сменить аватар…", action: selectAvatar)
+                        if model.cloudAvatar != nil {
+                            Button("Удалить аватар") { model.changeCloudAvatar(file: nil) }
+                        }
+                    }
                     Text(session.server).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     Toggle("Синхронизация с сервером", isOn: Binding(get: { model.endpoint.enabled }, set: setEnabled))
                     if model.endpoint.enabled {
@@ -52,6 +61,13 @@ struct VaultSettingsView: View {
                     model.synchronize(store: store, password: password, choices: choices)
                 }
             }
+    }
+    private func selectAvatar() {
+        let picker = NSOpenPanel()
+        picker.title = "Аватар учётной записи"
+        picker.canChooseDirectories = false
+        picker.allowedContentTypes = [.png, .jpeg, .webP, .heic]
+        if picker.runModal() == .OK, let file = picker.url { model.changeCloudAvatar(file: file) }
     }
     private func clear() { accountPassword = ""; choices = [:] }
     private func setEnabled(_ value: Bool) {
@@ -122,8 +138,7 @@ struct ToolbarCloudAccount: View {
 
     var body: some View {
         Button(action: openSettings) {
-            Image(systemName: "person.crop.circle")
-                .font(.system(size: 17))
+            CloudAvatarIcon(image: model.cloudAvatar, size: 19)
                 .overlay(alignment: .bottomTrailing) {
                     let connected = session != nil && connection == .connected
                     let unavailable = (session != nil && connection == .unavailable)
@@ -149,9 +164,11 @@ struct ToolbarCloudAccount: View {
             while !Task.isCancelled, model.unlocked, self.session == session {
                 let result: Connection
                 do {
-                    if let expiresAt = try await client.checkConnection(), !Task.isCancelled {
-                        try model.updateCloudSession(session, expiresAt: expiresAt)
-                    }
+                    let revision = model.cloudAvatarRevision
+                    let account = try await client.checkConnection()
+                    try Task.checkCancellation()
+                    if let expiresAt = account.expiresAt { try model.updateCloudSession(session, expiresAt: expiresAt) }
+                    await model.refreshCloudAvatar(tag: account.avatarTag, revision: revision, client: client, session: session)
                     result = .connected
                 }
                 catch is VaultCloudAuthenticationRequired { result = .expired }
@@ -162,5 +179,23 @@ struct ToolbarCloudAccount: View {
                 do { try await Task.sleep(for: .seconds(20)) } catch { return }
             }
         }
+    }
+}
+
+private struct CloudAvatarIcon: View {
+    let image: Data?
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if let image, let avatar = NSImage(data: image) {
+                Image(nsImage: avatar)
+                    .resizable().scaledToFill()
+                    .frame(width: size, height: size).clipShape(Circle())
+            } else {
+                Image(systemName: "person.crop.circle")
+                    .font(.system(size: size - 2))
+            }
+        }.accessibilityHidden(true)
     }
 }

@@ -154,16 +154,17 @@ final class VaultSyncClient: VaultSyncTransport, @unchecked Sendable {
         guard let url = URL(string: endpoint.address)?.appendingPathComponent(path) else { throw VaultError.message("Некорректный адрес сервера.") }
         let input = try fields.map { try JSONSerialization.data(withJSONObject: $0) }
         guard (input?.count ?? 0) <= 6 * 1024 * 1024 else { throw VaultError.message("Запрос слишком большой.") }
-        let data = try await request.run(url: url, token: token, data: input, timeout: timeout)
+        let reportDevice = path == "api/v1/me" || path == "api/v1/login"
+        let data = try await request.run(url: url, token: token, data: input, timeout: timeout, reportDevice: reportDevice)
         guard let response = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw VaultError.message("Некорректный ответ сервера.") }; return response
     }
-    func checkConnection() async throws -> Double? {
+    func checkConnection() async throws -> (expiresAt: Double?, avatarTag: String?) {
         guard token != nil else { throw VaultCloudAuthenticationRequired() }
         let account = try await api("api/v1/me", fields: nil)
         guard let vault = account["vault"] as? String, UUID(uuidString: vault) == endpoint.vault else {
             throw VaultError.message("Сервер вернул другую облачную базу.")
         }
-        return account["expiresAt"] as? Double
+        return (account["expiresAt"] as? Double, account["avatarTag"] as? String)
     }
     func login(username: String, password: String) async throws -> VaultCloudSession {
         let response = try await api("api/v1/login", fields: ["username": username, "password": password, "device": "SSH Hub · macOS"])

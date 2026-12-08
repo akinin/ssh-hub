@@ -31,13 +31,14 @@ def storage(root, user):
 
 def dashboard(accounts, user, token, *, admin=False, quota, total_quota, started, backup_root=None):
     scope = None if admin else user['id']
-    users = accounts.db.execute('SELECT id,username,role,enabled,created,vault FROM users WHERE (? IS NULL OR id=?) ORDER BY username', (scope, scope)).fetchall()
+    users = accounts.db.execute('''SELECT u.id,u.username,u.role,u.enabled,u.created,u.vault,a.tag FROM users u
+        LEFT JOIN avatars a ON a.user_id=u.id WHERE (? IS NULL OR u.id=?) ORDER BY u.username''', (scope, scope)).fetchall()
     devices = accounts.devices(scope, token)
     by_user = {}
     for device in devices: by_user.setdefault(device['userId'], []).append(device)
     result = []
     for row in users:
-        item = dict(zip(['id','username','role','enabled','created','vault'], row))
+        item = dict(zip(['id','username','role','enabled','created','vault','avatarTag'], row))
         own = by_user.get(item['id'], [])
         item.update(storage(accounts.root, item))
         item.update(devices=len(own), activeDevices=sum(d['sessions'] > 0 for d in own), sessions=sum(d['sessions'] for d in own),

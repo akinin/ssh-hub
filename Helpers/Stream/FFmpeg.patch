@@ -1,0 +1,46 @@
+--- a/libavformat/rtsp.c
++++ b/libavformat/rtsp.c
+@@ -2234,8 +2234,8 @@
+             goto fail2;
+         }
+         if (!rtsp_url_same_origin(s->url, reply->location)) {
+-            memset(rt->auth, 0, sizeof(rt->auth));
+-            memset(&rt->auth_state, 0, sizeof(rt->auth_state));
++            err = AVERROR(EACCES);
++            goto fail2;
+         }
+         ret = ff_format_check_set_url(s, reply->location);
+         if (ret < 0) {
+--- a/libavformat/tls_openssl.c
++++ b/libavformat/tls_openssl.c
+@@ -701,6 +701,8 @@
+     X509 *cert = NULL;
+     /* setup ca, private key, certificate */
+     if (s->ca_file) {
++        // SSH Hub supplies the approved leaf, including when it is signed by a CA.
++        X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(c->ctx), X509_V_FLAG_PARTIAL_CHAIN);
+         if (!SSL_CTX_load_verify_locations(c->ctx, s->ca_file, NULL))
+             av_log(h, AV_LOG_ERROR, "SSL_CTX_load_verify_locations %s\n", openssl_get_error(c));
+     } else {
+@@ -915,6 +917,21 @@
+             goto fail;
+         } else if (ret < 0) {
+             ret = print_ssl_error(h, ret);
++            goto fail;
++        }
++    }
++
++    if (!s->listen && !s->is_dtls && s->ca_file) {
++        // A trusted leaf that is itself a CA must not authorize a different leaf.
++        BIO *pem = BIO_new_file(s->ca_file, "r");
++        X509 *expected = pem ? PEM_read_bio_X509(pem, NULL, NULL, NULL) : NULL;
++        X509 *peer = SSL_get1_peer_certificate(c->ssl);
++        int matches = expected && peer && X509_cmp(expected, peer) == 0;
++        X509_free(peer);
++        X509_free(expected);
++        BIO_free(pem);
++        if (!matches) {
++            ret = AVERROR(EACCES);
+             goto fail;
+         }
+     }

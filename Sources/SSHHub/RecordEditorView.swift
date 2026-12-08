@@ -401,6 +401,10 @@ struct RecordEditorView: View {
         if kind == .ssh || kind.hasPassword || kind.isWeb, let issue = credentialEdit.validation(vault: store.credentialVault()) { return issue }
         if let error = appearance.validation ?? candidate.validation { return error }
         if !AliasTransfer.validGroup(group) { return "Путь папки — до 40 символов, без переносов строк." }
+        if kind.isStream && candidate.transport?.streamAuthentication == true,
+           kind.streamPlaybackURL(candidate.website, username: candidate.user, password: password) == nil {
+            return "Проверь логин и пароль видеопотока. Допустимо до 127 байт после URL-кодирования."
+        }
         if kind.isWeb && password.utf8.count > 16384 { return "Пароль сайта — до 16 КБ." }
         if kind.isWeb && record.transport?.webAutoLogin == true && !usesSharedCredential && (!keepPassword || removePassword || (password.isEmpty && !reusePassword)) { return "Для автоматического входа укажи и сохрани пароль сайта." }
         if password.contains(where: { $0.isNewline || $0 == "\0" }) { return "Пароль должен занимать одну строку." }
@@ -439,7 +443,25 @@ struct RecordEditorView: View {
                 else if kind.isWeb { webFields }
                 else if kind.isStream {
                     RecordFieldRow("Адрес потока") { TextField(kind.rawValue + "://camera.example.com/stream", text: $record.website).textFieldStyle(.roundedBorder).accessibilityIdentifier("recordStreamURL") }
-                    Text("Поток открывается в IINA. Укажи адрес без логина и пароля.").font(.caption).foregroundStyle(.secondary)
+                    Toggle("Вход по логину и паролю", isOn: Binding(
+                        get: { settings.wrappedValue.streamAuthentication == true },
+                        set: { settings.wrappedValue.streamAuthentication = $0 }
+                    )).accessibilityIdentifier("recordStreamAuthentication")
+                    if settings.wrappedValue.streamAuthentication == true {
+                        RecordFieldRow("Логин") {
+                            TextField("Имя пользователя", text: $record.user).textFieldStyle(.roundedBorder)
+                                .accessibilityIdentifier("recordStreamUser")
+                        }
+                        RecordFieldRow("Пароль") {
+                            PasswordEntryView(prompt: reusePassword && !removePassword ? "Пароль сохранён" : "Запросить при подключении",
+                                              text: $password, changedAt: passwordDate, savedPassword: passwordReader)
+                                .accessibilityIdentifier("recordStreamPassword")
+                        }
+                        Toggle("Сохранить пароль в базе", isOn: $keepPassword)
+                        if reusePassword && !removePassword {
+                            Button("Удалить сохранённый пароль") { removePassword = true }
+                        }
+                    }
                 }
                 else if kind.isSession { transportFields }
                 else { Text("Добавь инструкции в документации и файлы во вложениях после сохранения записи.").foregroundStyle(.secondary) }
@@ -652,9 +674,12 @@ struct RecordEditorView: View {
             if original == nil, let seed {
                 appearance.name = seed.title; record.host = seed.host; record.user = seed.user; record.port = seed.port; record.website = seed.website
             }
+            if kind.isStream, record.transport?.streamAuthentication == nil { record.user = "" }
             let vault = store.credentialVault()
             credentialEdit = RecordCredentialEdit(key: savedEntry?.favoriteID, document: vault.document, scope: vault.repository.scope)
-            if let template, RecordCredentialChoice.supports(template) {
+            if let template, kind.isStream {
+                storedPassword = SSHPasswordStore.hasStoredPassword(for: template, config: store.config.url)
+            } else if let template, RecordCredentialChoice.supports(template) {
                 let choice = vault.document.choice(for: template.favoriteID)
                 if choice.isExternal {
                     inheritedCredential = choice
@@ -689,8 +714,10 @@ struct RecordEditorView: View {
                 _ = try store.duplicateCredentialSource(template, target: target, expected: inheritedCredential)
             }
             if kind == .ssh || kind.hasPassword || kind.isWeb { bindingChange = try store.applyCredentialEdit(credentialEdit, target: target.favoriteID) }
-            let changePassword = !usesSharedCredential && ((original != nil && (removePassword || (!keepPassword && reusePassword))) ||
-                ((kind.isWeb || kind == .ssh || kind.hasPassword) && keepPassword && !removePassword && !password.isEmpty))
+            let streamAuthentication = candidate.transport?.streamAuthentication == true
+            let changePassword = (!kind.isStream || streamAuthentication) && !usesSharedCredential &&
+                ((original != nil && (removePassword || (!keepPassword && reusePassword))) ||
+                 ((kind.isWeb || kind == .ssh || kind.hasPassword || kind.isStream) && keepPassword && !removePassword && !password.isEmpty))
             if changePassword {
                 previousPassword = try SSHPasswordStore.storedPassword(for: target, config: store.config.url)
                 try SSHPasswordStore.set(keepPassword && !removePassword && !password.isEmpty ? password : nil, for: target, config: store.config.url); credentialChanged = true

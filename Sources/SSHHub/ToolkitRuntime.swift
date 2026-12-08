@@ -98,6 +98,8 @@ struct TLSCertificateSnapshot: Equatable {
     var expires: Date?
     var subject: String
     var fingerprint: String
+    var peerDER: Data? = nil
+    var commonName: String? = nil
     var warning: Bool { !trusted || expires == nil || expires!.timeIntervalSinceNow < 30 * 86400 }
 }
 final class TLSInspector: @unchecked Sendable {
@@ -143,7 +145,15 @@ final class TLSInspector: @unchecked Sendable {
                 var snapshot = TLSCertificateSnapshot(trusted: trusted, expires: nil, subject: "", fingerprint: "")
                 for (index, certificate) in certificates.enumerated() {
                     let bytes = SecCertificateCopyData(certificate) as Data
-                    if index == 0 { snapshot.subject = SecCertificateCopySubjectSummary(certificate) as String? ?? "Без имени"; snapshot.fingerprint = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined() }
+                    if index == 0 {
+                        snapshot.subject = SecCertificateCopySubjectSummary(certificate) as String? ?? "Без имени"
+                        snapshot.fingerprint = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                        snapshot.peerDER = bytes
+                        var commonName: CFString?
+                        if SecCertificateCopyCommonName(certificate, &commonName) == errSecSuccess {
+                            snapshot.commonName = commonName as String?
+                        }
+                    }
                     rows.append("\n\(index + 1). \(SecCertificateCopySubjectSummary(certificate) as String? ?? "Без имени")")
                     rows.append("SHA-256: " + SHA256.hash(data: bytes).map { String(format: "%02X", $0) }.joined(separator: ":"))
                     let keys = [kSecOIDX509V1IssuerName, kSecOIDX509V1SubjectName, kSecOIDX509V1ValidityNotBefore, kSecOIDX509V1ValidityNotAfter, kSecOIDSubjectAltName]

@@ -9,7 +9,13 @@ import Network
     static func read(_ entry: SSHAlias, config: URL) throws -> String {
         if !entry.isQuickConnection, let saved = try SSHPasswordStore.password(for: entry, config: entry.credentialConfig(fallback: config)) { return saved }
         let alert = NSAlert(); alert.messageText = "Вход · " + (entry.recordKind?.title ?? "") + " · " + entry.name
-        alert.informativeText = entry.user + " · " + (entry.recordKind == .webdav ? entry.website ?? "" : entry.host + ":" + entry.port) + ". Пароль используется только для этого сеанса."
+        let location: String
+        if entry.recordKind?.isStream == true, let target = entry.availabilityEndpoint {
+            location = "\(target.host):\(target.port)"
+        } else {
+            location = entry.recordKind == .webdav ? entry.website ?? "" : entry.host + ":" + entry.port
+        }
+        alert.informativeText = entry.user + " · " + location + ". Пароль используется только для этого сеанса."
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 26)); alert.accessoryView = field; alert.window.initialFirstResponder = field
         alert.addButton(withTitle: "Подключиться"); alert.addButton(withTitle: "Отмена")
         guard alert.runModal() == .alertFirstButtonReturn else { throw CancellationError() }
@@ -21,6 +27,7 @@ import Network
     let web: WebPageModel?
     let files: RemoteFilesModel?
     let desktop: DesktopSession?
+    let stream: StreamSession?
     let tunnel = ConnectionTunnel()
     private let config: URL
     private var connecting: Task<Void, Never>?
@@ -34,6 +41,7 @@ import Network
         web = entry.recordKind?.isWeb == true ? WebPageModel(entry: entry, config: config, setupOnly: loginSetup) : nil
         files = entry.recordKind?.isFiles == true ? RemoteFilesModel(entry: entry, config: config) : nil
         desktop = entry.recordKind?.isDesktop == true ? DesktopSession(entry: entry, config: config) : nil
+        stream = entry.recordKind?.isStream == true ? StreamSession(entry: entry, config: config) : nil
         desktop?.onRequestStart = { [weak self] in self?.start() }
         desktop?.onRequestStop = { [weak self] in self?.stop() }
         web?.onRequestStart = { [weak self] in self?.start() }
@@ -54,10 +62,11 @@ import Network
             } catch is CancellationError {} catch { self.web?.error = error.localizedDescription; self.desktop?.status = error.localizedDescription }
         }
     }
-    private func launch() { if web?.started == false { web?.start() }; if files?.connected == false { files?.connect() }; desktop?.start() }
-    func stop() { generation = UUID(); connecting?.cancel(); connecting = nil; web?.stop(); files?.stop(); desktop?.stop(); tunnel.stop() }
+    private func launch() { if web?.started == false { web?.start() }; if files?.connected == false { files?.connect() }; desktop?.start(); stream?.start() }
+    func stop() { generation = UUID(); connecting?.cancel(); connecting = nil; web?.stop(); files?.stop(); desktop?.stop(); stream?.stop(); tunnel.stop() }
 }
 struct ConnectionPageView: View {
+    @EnvironmentObject private var store: AliasStore
     @ObservedObject var session: ConnectionPageSession
     var body: some View {
         VStack(spacing: 0) {
@@ -65,6 +74,7 @@ struct ConnectionPageView: View {
         if let model = session.web { WebPageView(model: model) }
         else if let model = session.files { RemoteFilesView(model: model) }
         else if let model = session.desktop { DesktopPageView(session: model) }
+        else if let model = session.stream { StreamPageView(model: model) { store.openStreamExternally(session.entry) } }
         }
     }
 }

@@ -177,8 +177,19 @@ import Foundation
         let record = try QuickConnectionTarget.record(from: entry)
         let decoded = try JSONDecoder().decode(LocalConnectionRecord.self, from: JSONEncoder().encode(record))
         try require(decoded == record && entry.canConnect && !entry.isConsole, "stream survives a save round-trip and opens as a session")
+        try require(record.transport?.streamAuthentication != true, "existing unauthenticated video remains anonymous")
+        let authorized = RecordKind.rtsps.streamPlaybackURL(address, username: "Viewer @", password: "p:ss#%")
+        let parts = authorized.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        try require(parts?.user == "Viewer @" && parts?.password == "p:ss#%" && parts?.query == "channel=1&quality=main", "credentials are encoded separately without changing the stream query")
+        try require(RecordKind.rtsps.streamPlaybackURL(address, username: "bad:user", password: "p") == nil, "invalid Basic/Digest username")
+        try require(RecordKind.rtsps.streamPlaybackURL(address, username: "user", password: String(repeating: "%", count: 100)) == nil, "encoded credentials cannot overflow the transport buffer")
         try require(entry.availabilityEndpoint?.port == 322 && RecordKind.rtsp.defaultPort == "554", "RTSP and RTSPS default ports")
-        try require(RecordKind.rtsps.streamPlayerArguments(address) == ["--mpv-tls-verify=yes", "--mpv-rtsp-transport=tcp", address], "RTSPS is sent to the player with TLS verification")
+        let playerOptions = ["--mpv-demuxer-lavf-format=rtsp", "--mpv-rtsp-transport=tcp", "--mpv-ytdl=no", "--mpv-tls-verify=yes"]
+        try require(RecordKind.rtsps.streamPlayerArguments(address) == playerOptions + ["--mpv-demuxer-lavf-o=tls_verify=1,timeout=5000000", address], "RTSPS is sent to the player with TLS verification")
+        let leaf = URL(fileURLWithPath: "/tmp/fixture.pem")
+        let privateCertificate = RecordKind.rtsps.streamPlayerArguments(address, trustedLeaf: leaf, certificateName: "camera.example.test")
+        try require(privateCertificate == playerOptions + ["--mpv-demuxer-lavf-o=tls_verify=1,timeout=5000000,ca_file=/tmp/fixture.pem,verifyhost=camera.example.test", address], "private leaf and expected certificate name are scoped to this launch")
+        try require(RecordKind.rtsps.streamPlayerArguments(address, trustedLeaf: leaf, certificateName: "camera.example.test,tls_verify=0")?.contains(where: { $0.contains("tls_verify=0") }) == false, "certificate names cannot add demuxer options")
         try require(RecordKind.rtsp.streamURL(address) == nil && RecordKind.rtsps.streamURL("rtsps://name:password@camera.example.test/live") == nil, "scheme and credential validation")
         try require(RecordKind.rtsp.streamURL("rtsp://[2001:db8::1]:8554/cam")?.port == 8554, "custom port and IPv6")
     }

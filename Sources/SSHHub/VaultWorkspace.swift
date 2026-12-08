@@ -118,6 +118,13 @@ struct VaultCollection: Codable, Equatable {
         var id: Self { self }
     }
 
+    private struct CachedCloudAvatar: Codable {
+        let server: String
+        let vault: UUID
+        let tag: String
+        let image: Data
+    }
+
     private struct SavedSyncKey: Codable {
         let server: String
         let vault: UUID
@@ -140,6 +147,9 @@ struct VaultCollection: Codable, Equatable {
     @Published var conflicts: [String] = []
     @Published var endpoint = VaultSyncEndpoint()
     @Published private(set) var cloudSession: VaultCloudSession?
+    @Published private(set) var cloudAvatar: Data?
+    private var cloudAvatarTag: String?
+    private(set) var cloudAvatarRevision = UUID()
     @Published private var rejectedCloudToken: String?
     @Published private var savedSyncKey: SavedSyncKey?
     @Published private var syncKeyNeedsPassword = false
@@ -181,6 +191,63 @@ struct VaultCollection: Codable, Equatable {
         guard unlocked, !AppAccess.shared.locked, cloudSession == session,
               endpoint.address == session.server, endpoint.vault == session.vault else { return }
         rejectedCloudToken = session.token
+        clearCloudAvatar()
+    }
+    private func clearCloudAvatar() {
+        cloudAvatar = nil
+        cloudAvatarTag = nil
+        cloudAvatarRevision = UUID()
+    }
+    private func applyCloudAvatar(_ image: Data?, tag: String?, session: VaultCloudSession) {
+        cloudAvatarTag = tag
+        cloudAvatar = image
+        let cached: CachedCloudAvatar?
+        if let image, let tag { cached = CachedCloudAvatar(server: session.server, vault: session.vault, tag: tag, image: image) }
+        else { cached = nil }
+        try? database?.set("cloud/avatar", cached.map { try VaultCollection.encode($0) })
+    }
+
+    private func matchesCloudAccount(_ session: VaultCloudSession) -> Bool {
+        unlocked && !AppAccess.shared.locked && activeCloudSession?.token == session.token &&
+            endpoint.address == session.server && endpoint.vault == session.vault
+    }
+    func refreshCloudAvatar(tag: String?, revision: UUID, client: VaultSyncClient, session: VaultCloudSession) async {
+        guard matchesCloudAccount(session), cloudAvatarRevision == revision, tag != cloudAvatarTag else { return }
+        guard tag != nil else { applyCloudAvatar(nil, tag: nil, session: session); return }
+        guard let reply = try? await client.api("api/v1/avatar", fields: nil),
+              let newTag = reply["avatarTag"] as? String, let encoded = reply["png"] as? String,
+              let image = CloudAvatar.decode(encoded), !Task.isCancelled,
+              matchesCloudAccount(session), cloudAvatarRevision == revision else { return }
+        applyCloudAvatar(image, tag: newTag, session: session)
+    }
+    func changeCloudAvatar(file: URL?) {
+        guard !busy, let session = activeCloudSession, matchesCloudAccount(session) else { return }
+        let target = endpoint
+        let operation = generation
+        cloudAvatarRevision = UUID()
+        busy = true; error = nil; status = nil
+        task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if generation == operation { busy = false; client = nil } }
+            do {
+                let image: Data?
+                if let file {
+                    image = try await Task.detached(priority: .userInitiated) { try CloudAvatar.prepare(file) }.value
+                } else { image = nil }
+                try Task.checkCancellation()
+                guard generation == operation, matchesCloudAccount(session) else { return }
+                let transport = try VaultSyncClient(endpoint: target, token: session.token)
+                client = transport
+                let field: Any = image.map { $0.base64EncodedString() as Any } ?? NSNull()
+                let result = try await transport.api("api/v1/avatar", fields: ["png": field])
+                guard generation == operation, matchesCloudAccount(session) else { return }
+                cloudAvatarRevision = UUID()
+                applyCloudAvatar(image, tag: result["avatarTag"] as? String, session: session)
+                status = image == nil ? "Аватар удалён" : "Аватар обновлён"
+            } catch {
+                if generation == operation, matchesCloudAccount(session) { self.error = error.localizedDescription }
+            }
+        }
     }
     init(config: URL, root: URL? = nil, file: URL? = nil, required: Bool = false, biometrics: VaultBiometricStorage? = nil) {
         self.config = config; self.required = required; self.biometricStorage = biometrics ?? (required ? VaultBiometricKeychain() : VaultNoBiometrics())
@@ -200,7 +267,7 @@ struct VaultCollection: Codable, Equatable {
         onWillLock?(); biometricContext?.invalidate(); biometricContext = nil
         generation = UUID(); task?.cancel(); client?.cancel(); client = nil; busy = false; pending = nil; conflicts = []
         database?.lock(); unlocked = false; customDatabaseName = nil; cloudSession = nil; rejectedCloudToken = nil; savedSyncKey = nil; syncKeyNeedsPassword = false
-        syncPasswordPrompt = nil
+        syncPasswordPrompt = nil; clearCloudAvatar()
         endpoint = VaultSyncEndpoint(); error = nil; status = nil; runtimeCache.clear()
         NotificationCenter.default.post(name: RecordTOTPStore.changed, object: nil)
     }
@@ -411,6 +478,11 @@ struct VaultCollection: Codable, Equatable {
         store.localRecords = try store.localRepository.load()
         if let value = try database.get("sync/endpoint") { endpoint = try JSONDecoder().decode(VaultSyncEndpoint.self, from: value) }
         if let value = try database.get("cloud/session") { cloudSession = try JSONDecoder().decode(VaultCloudSession.self, from: value) }
+        if let session = activeCloudSession, let value = try? database.get("cloud/avatar"),
+           let avatar = try? JSONDecoder().decode(CachedCloudAvatar.self, from: value), avatar.image.count <= CloudAvatar.maxBytes,
+           avatar.server == session.server, avatar.vault == session.vault {
+            cloudAvatarTag = avatar.tag; cloudAvatar = avatar.image
+        }
         savedSyncKey = try database.get("sync/key").map { try JSONDecoder().decode(SavedSyncKey.self, from: $0) }
     }
     func login(password: String) {
@@ -429,6 +501,7 @@ struct VaultCollection: Codable, Equatable {
                 var connected = target; connected.vault = session.vault; connected.username = session.username; connected.enabled = true
                 try database.transaction { try database.set("cloud/session", VaultCollection.encode(session)); try database.set("sync/endpoint", VaultCollection.encode(connected)) }
                 if self.endpoint.address != connected.address || self.endpoint.vault != connected.vault { self.syncKeyNeedsPassword = false }
+                self.clearCloudAvatar()
                 self.endpoint = connected; self.cloudSession = session
                 self.status = "Вход выполнен: " + session.username + ". Локальные данные сохраняются и без сервера."
             } catch { if self.generation == operation { self.error = error.localizedDescription } }
@@ -438,9 +511,14 @@ struct VaultCollection: Codable, Equatable {
     func logout() {
         guard !busy, let session = cloudSession, let database else { return }
         var targetEndpoint = endpoint; targetEndpoint.enabled = false
-        do { try database.transaction { try database.set("cloud/session", nil); try database.set("sync/endpoint", VaultCollection.encode(targetEndpoint)) } }
+        do { try database.transaction {
+            try database.set("cloud/session", nil)
+            try database.set("cloud/avatar", nil)
+            try database.set("sync/endpoint", VaultCollection.encode(targetEndpoint))
+        } }
         catch { self.error = error.localizedDescription; return }
         endpoint = targetEndpoint; cloudSession = nil; conflicts = []; pending = nil
+        clearCloudAvatar()
         syncPasswordPrompt = nil
         // Local sign-out succeeds even while offline. Revoke remotely if reachable;
         // administrator disable/reset revokes all device sessions immediately.
@@ -577,7 +655,7 @@ struct VaultCollection: Codable, Equatable {
                         return
                     }
                     if error is VaultCloudAuthenticationRequired, let db = self.database {
-                        do { try db.set("cloud/session", nil); self.cloudSession = nil }
+                        do { try db.set("cloud/session", nil); self.cloudSession = nil; self.clearCloudAvatar() }
                         catch { self.error = error.localizedDescription; return }
                         self.syncPasswordPrompt = nil
                     }

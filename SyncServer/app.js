@@ -1,6 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
-let me = null, data = null, csrf = '', epoch = 0, refreshing = false, writing = false, toastTimer, saveEditor = null;
+let me = null, data = null, csrf = '', epoch = 0, refreshing = null, writing = false, toastTimer, saveEditor = null;
 const pages = {users:0,devices:0,storage:0};
 const views = {
   overview:['Обзор','Облачная синхронизация и состояние хранилища'],
@@ -31,7 +31,16 @@ function node(tag, attrs={}, children=[]) {
 function icon(name) { const value=document.createElementNS('http://www.w3.org/2000/svg','svg'), use=document.createElementNS(value.namespaceURI,'use');use.setAttribute('href','#i-'+name);value.setAttribute('aria-hidden','true');value.append(use);return value; }
 function button(text, action, id='', style='secondary') { return node('button',{type:'button',class:style,text,data:{action,id}}); }
 function badge(text,style='') { return node('span',{class:'badge '+style,text}); }
-function avatar(name) { return node('span',{class:'avatar',text:name.slice(0,2).toUpperCase()}); }
+function avatar(user) {
+  const initials=user.username.slice(0,2).toUpperCase(),element=node('span',{class:'avatar',text:initials});
+  if(user.avatarTag){
+    const image=node('img',{src:'/api/v1/avatar/'+encodeURIComponent(user.id)+'?v='+encodeURIComponent(user.avatarTag),alt:'',decoding:'async'});
+    image.addEventListener('load',()=>element.replaceChildren(image),{once:true});
+    image.addEventListener('error',()=>image.remove(),{once:true});
+    element.append(image);
+  }
+  return element;
+}
 function bytes(value=0) { if(!value)return '0 Б';const units=['Б','КиБ','МиБ','ГиБ','ТиБ'];const index=Math.min(4,Math.floor(Math.log(value)/Math.log(1024)));return new Intl.NumberFormat('ru-RU',{maximumFractionDigits:index?1:0}).format(value/1024**index)+' '+units[index]; }
 function number(value=0) {return new Intl.NumberFormat('ru-RU').format(value);}
 function date(value,short=false) {return value?new Intl.DateTimeFormat('ru-RU',{day:'2-digit',month:'short',...(short?{}:{year:'numeric'}),hour:'2-digit',minute:'2-digit'}).format(new Date(value*1000)):'Ещё не было';}
@@ -52,7 +61,7 @@ async function api(path,value) {
   try {response=await fetch(path,{credentials:'same-origin',cache:'no-store',redirect:'error',method:value===undefined?'GET':'POST',headers:value===undefined?{}:{'Content-Type':'application/json','X-SSH-Hub-CSRF':csrf},body:value===undefined?undefined:JSON.stringify(value)});}
   catch {throw Error('Сервер недоступен. Проверь подключение к сети и VPN.');}
   let result;try{result=await response.json();}catch{throw Error('Сервер вернул некорректный ответ.');}
-  if(!response.ok){if(response.status===401&&result.error==='unauthorized')signedOut();throw Error(errors[result.error]||'Не удалось выполнить запрос ('+response.status+').');}
+  if(!response.ok){if(me&&response.status===401&&result.error==='unauthorized')signedOut();throw Error(errors[result.error]||'Не удалось выполнить запрос ('+response.status+').');}
   return result;
 }
 function route() {
@@ -61,12 +70,17 @@ function route() {
   for(const item of document.querySelectorAll('nav a')){item.classList.toggle('active',item.dataset.view===name);if(item.dataset.view===name)item.setAttribute('aria-current','page');else item.removeAttribute('aria-current');}
   $('pageTitle').textContent=views[name][0];$('pageDescription').textContent=views[name][1];
 }
-async function refresh(initial=false) {
-  if(refreshing||writing)return;refreshing=true;const version=epoch;$('refresh').disabled=true;$('refresh').classList.add('busy-spin');
+function refresh(initial=false) {
+  if(writing)return Promise.resolve();
+  if(!refreshing)refreshing=refreshDashboard(initial).finally(()=>{refreshing=null;});
+  return refreshing;
+}
+async function refreshDashboard(initial) {
+  const version=epoch;$('refresh').disabled=true;$('refresh').classList.add('busy-spin');
   try {
     const identity=await api('/api/v1/me');const next=await api(identity.role==='admin'?'/api/admin/dashboard':'/api/v1/dashboard');
     if(version!==epoch)return;const entering=!me;me=identity;csrf=identity.csrf;data=next;
-    $('loginScreen').hidden=true;$('workspace').hidden=false;$('myName').textContent=me.username;$('myRole').textContent=me.role==='admin'?'Администратор':'Пользователь';$('myAvatar').textContent=me.username.slice(0,2).toUpperCase();
+    $('loginScreen').hidden=true;$('workspace').hidden=false;$('myName').textContent=me.username;$('myRole').textContent=me.role==='admin'?'Администратор':'Пользователь';$('myAvatar').replaceChildren(avatar(me));
     $('pageKicker').textContent=me.role==='admin'?'Панель управления':'Личный кабинет';
     for(const item of document.querySelectorAll('.admin-only'))item.hidden=me.role!=='admin';
     $('usersCount').textContent=data.summary.users;$('serverVersion').textContent=data.version;$('updatedAt').textContent='Обновлено '+date(data.generatedAt,true);
@@ -74,7 +88,7 @@ async function refresh(initial=false) {
   } catch(error) {
     if(me){showError('pageError',error.message);$('serverState').textContent='Нет связи с сервером';document.querySelector('.server-state').classList.add('offline');}
     else if(!initial)showError('loginError',error.message);
-  } finally {refreshing=false;$('refresh').disabled=false;$('refresh').classList.remove('busy-spin');}
+  } finally {$('refresh').disabled=false;$('refresh').classList.remove('busy-spin');}
 }
 function metrics(id,values) {$(id).replaceChildren(...values.map(([label,value,note,symbol])=>node('div',{class:'metric'},[node('div',{class:'metric-label'},[label,icon(symbol)]),node('div',{class:'metric-value',text:String(value)}),node('div',{class:'metric-note',text:note})])));}
 function chart(id,field) {
@@ -108,20 +122,23 @@ function table(id,headers,items,row,key) {
   if(items.length>size&&key){const prev=button('←','page-prev',key),next=button('→','page-next',key);prev.disabled=page===0;next.disabled=(page+1)*size>=items.length;pages[key]=page;host.append(node('div',{class:'pagination'},[number(page*size+1)+'–'+number(Math.min((page+1)*size,items.length))+' из '+number(items.length),node('div',{},[prev,next])]));}
 }
 function usersTable() {
-  if(!data)return;const term=$('userSearch').value.toLowerCase(),filter=$('userFilter').value;
+  if(!data)return;const term=$('userSearch').value.toLowerCase(),filter=$('userFilter').dataset.value;
   const items=data.users.filter(item=>item.username.toLowerCase().includes(term)&&(filter==='all'||(filter==='enabled')===Boolean(item.enabled)));
   table('usersTable',['Пользователь','Роль','Статус','Устройства','Хранилище','Активность',''],items,item=>[
-    node('div',{class:'name-cell'},[avatar(item.username),node('div',{},[button(item.username,'user-details',item.id,'user-link'),item.id===me.id?node('small',{text:'Это ты'}):null])]),
+    node('div',{class:'name-cell'},[avatar(item),node('div',{},[button(item.username,'user-details',item.id,'user-link'),item.id===me.id?node('small',{text:'Это ты'}):null])]),
     badge(item.role==='admin'?'Администратор':'Пользователь',item.role==='admin'?'blue':''),badge(item.enabled?'Включён':'Отключён',item.enabled?'good':''),number(item.activeDevices),
     node('div',{class:'storage-mini'},[bytes(item.bytes),progress(item.bytes,item.quotaBytes)]),node('span',{text:relative(item.lastSeen),title:date(item.lastSeen)}),node('div',{class:'table-actions'},[button('Управлять','user-details',item.id)])
   ],'users');
 }
 function devicesTable() {
-  if(!data)return;const term=$('deviceSearch').value.toLowerCase(),filter=$('deviceFilter').value;$('deviceTotal').textContent=number(data.devices.length);
-  const items=data.devices.filter(item=>[item.name,item.username,item.ip].some(value=>value.toLowerCase().includes(term))&&(filter==='all'||(filter==='active')===Boolean(item.sessions)));
-  table('devicesTable',['Устройство',...(me.role==='admin'?['Пользователь']:[]),'Доступ','Последняя активность','IP-адрес',''],items,item=>[
-    node('div',{class:'name-cell'},[node('span',{class:'device-icon'},[icon(item.kind==='web'?'grid':'device')]),node('div',{},[node('strong',{text:item.name}),node('small',{text:[item.platform|| (item.kind==='web'?'Веб-панель':'Приложение'),item.version,item.current?'Этот сеанс':''].filter(Boolean).join(' · ')})])]),
-    ...(me.role==='admin'?[item.username]:[]),badge(item.sessions?'Разрешён':'Нет сеансов',item.sessions?'good':''),node('span',{text:relative(item.lastSeen),title:date(item.lastSeen)}),item.ip||'—',
+  if(!data)return;const term=$('deviceSearch').value.toLowerCase(),filter=$('deviceFilter').dataset.value;$('deviceTotal').textContent=number(data.devices.length);
+  const items=data.devices.filter(item=>[item.name,item.username,item.localIP,item.ip,item.version].some(value=>value?.toLowerCase().includes(term))&&(filter==='all'||(filter==='active')===Boolean(item.sessions)));
+  table('devicesTable',['Устройство',...(me.role==='admin'?['Пользователь']:[]),'Доступ','Последняя активность','IP-адрес','Версия',''],items,item=>[
+    node('div',{class:'name-cell'},[node('span',{class:'device-icon'},[icon(item.kind==='web'?'grid':'device')]),node('div',{},[node('strong',{text:item.name}),node('small',{text:[item.platform|| (item.kind==='web'?'Веб-панель':'Приложение'),item.current?'Этот сеанс':''].filter(Boolean).join(' · ')})])]),
+    ...(me.role==='admin'?[item.username]:[]),badge(item.sessions?'Разрешён':'Нет сеансов',item.sessions?'good':''),node('span',{text:relative(item.lastSeen),title:date(item.lastSeen)}),item.localIP
+      ? node('span',{text:item.localIP,title:'Локальный IP устройства'})
+      : node('div',{class:'device-address'},[node('span',{text:item.ip||'—'}),...(item.ip?[node('small',{text:'Адрес подключения'})]:[])]),
+    item.kind==='app'&&item.version?item.version:'—',
     node('div',{class:'table-actions'},[button('Название','device-rename',item.id),...(item.sessions?[button('Отозвать','device-revoke',item.id,'danger')]:[])])
   ],'devices');
 }
@@ -132,7 +149,7 @@ function historyTable() {
 const eventNames={login:'Вход в облако',logout:'Выход из облака',user_created:'Создана учётная запись',user_enabled:'Доступ включён',user_disabled:'Доступ отключён',password_changed:'Изменён пароль учётной записи',password_reset:'Сброшен пароль учётной записи',role_admin:'Назначен администратор',role_user:'Назначена роль пользователя',sessions_revoked:'Завершены все сеансы',device_revoked:'Отозван доступ устройства',device_renamed:'Изменено название устройства',sync_push:'Сохранён снимок',sync_pull:'Получен снимок',sync_error:'Ошибка синхронизации'};
 function eventGroup(action){return action.startsWith('sync_')?'sync':action.startsWith('user_')||action.startsWith('role_')||action.startsWith('password_')?'users':'access';}
 function activity(id,items){$(id).replaceChildren(...items.map(item=>node('div',{class:'event'},[node('span',{class:'event-icon'},[icon(item.action.startsWith('sync_')?'refresh':eventGroup(item.action)==='users'?'users':'shield')]),node('div',{},[node('div',{class:'event-title',text:eventNames[item.action]||'Событие'}),node('div',{class:'event-description',text:[item.username,item.device,item.revision?'Ревизия '+item.revision:'',item.actor!==item.username?'Автор: '+item.actor:''].filter(Boolean).join(' · ')})]),node('time',{datetime:new Date(item.created*1000).toISOString(),text:date(item.created,true),title:date(item.created)})])));if(!items.length)$(id).append(empty('Пока нет событий','Новые входы и синхронизации появятся здесь.','clock'));}
-function renderActivity(){if(!data)return;const filter=$('activityFilter').value;activity('activityList',data.activity.filter(item=>filter==='all'||eventGroup(item.action)===filter));}
+function renderActivity(){if(!data)return;const filter=$('activityFilter').dataset.value;activity('activityList',data.activity.filter(item=>filter==='all'||eventGroup(item.action)===filter));}
 function ask(title,text,action='Подтвердить'){
   return new Promise(resolve=>{$('confirmationTitle').textContent=title;$('confirmationText').textContent=text;$('acceptConfirmation').textContent=action;let accepted=false;
     $('acceptConfirmation').onclick=()=>{accepted=true;$('confirmation').close();};$('cancelConfirmation').onclick=()=>$('confirmation').close();$('confirmation').onclose=()=>resolve(accepted);$('confirmation').showModal();});
@@ -164,10 +181,14 @@ $('editorForm').onsubmit=async event=>{event.preventDefault();if(!saveEditor||wr
   finally{for(const item of form.elements)item.disabled=false;writing=false;await refresh();}};
 for(const id of ['closeEditor','cancelEditor'])$(id).onclick=()=>$('editor').close();
 $('editor').addEventListener('close',()=>{for(const input of $('editorBody').querySelectorAll('input[type=password]'))input.value='';});
-$('loginForm').onsubmit=async event=>{event.preventDefault();if(writing)return;writing=true;showError('loginError','');const submit=event.submitter;submit.disabled=true;
+$('loginForm').onsubmit=async event=>{event.preventDefault();if(writing)return;writing=true;showError('loginError','');const submit=$('loginForm').querySelector('button[type=submit]');submit.disabled=true;submit.textContent='Вход…';
+  let signedIn=false;
   try{const ua=navigator.userAgent,platform=/Android/.test(ua)?'Android':/iPhone|iPad/.test(ua)?'iOS':/Mac/.test(ua)?'macOS':/Windows/.test(ua)?'Windows':'Linux';const browser=/Edg\//.test(ua)?'Edge':/Firefox\//.test(ua)?'Firefox':/Chrome\//.test(ua)?'Chrome':'Safari';let deviceId;try{deviceId=localStorage.getItem('sshHubDeviceId');if(!deviceId){deviceId=crypto.randomUUID();localStorage.setItem('sshHubDeviceId',deviceId);}}catch{}
-    await api('/api/v1/login',{username:$('username').value,password:$('password').value,device:browser+' · '+platform,deviceId,platform,clientVersion:'Web 2.0'});epoch++;location.hash='overview';
-  }catch(error){showError('loginError',error.message);}finally{$('password').value='';submit.disabled=false;writing=false;await refresh(true);}};
+    if(refreshing)await refreshing;
+    await api('/api/v1/login',{username:$('username').value,password:$('password').value,device:browser+' · '+platform,deviceId,platform,clientVersion:'Web 2.0'});epoch++;location.hash='overview';signedIn=true;
+  }catch(error){showError('loginError',error.message);}finally{$('password').value='';submit.disabled=false;submit.textContent='Войти';writing=false;}
+  if(signedIn)await refresh();
+};
 $('logout').onclick=async()=>{try{await api('/api/v1/logout',{});signedOut();notify('Ты вышел из облака.');}catch(error){notify(error.message,true);}};
 $('accountLogout').onclick=()=>$('logout').click();
 $('passwordForm').onsubmit=async event=>{event.preventDefault();if($('accountPassword').value!==$('accountConfirmation').value){notify('Пароли не совпадают.',true);return;}if(!await ask('Изменить пароль?', 'Все приложения и браузеры, включая этот сеанс, должны будут войти заново. Мастер-пароль базы останется прежним.','Изменить пароль'))return;
@@ -175,8 +196,41 @@ $('passwordForm').onsubmit=async event=>{event.preventDefault();if($('accountPas
 $('revokeOwnSessions').onclick=async()=>{if(await ask('Выйти на всех устройствах?','Этот браузер тоже завершит сеанс. Локальные данные в приложениях сохранятся.','Завершить все сеансы'))await mutation('/api/v1/sessions/revoke',{},'Все сеансы завершены.');};
 $('copyAddress').onclick=async()=>{try{await navigator.clipboard.writeText(location.origin);notify('Адрес скопирован.');}catch{notify('Выдели и скопируй адрес из поля.',true);}};
 $('newUser').onclick=newUser;$('refresh').onclick=()=>refresh();
-for(const id of ['userSearch','userFilter'])$(id).addEventListener('input',()=>{pages.users=0;usersTable();});
-for(const id of ['deviceSearch','deviceFilter'])$(id).addEventListener('input',()=>{pages.devices=0;devicesTable();});
-$('activityFilter').onchange=renderActivity;window.addEventListener('hashchange',()=>{route();window.scrollTo(0,0);});
+const redrawUsers=()=>{pages.users=0;usersTable();};
+const redrawDevices=()=>{pages.devices=0;devicesTable();};
+$('userSearch').addEventListener('input',redrawUsers);
+$('deviceSearch').addEventListener('input',redrawDevices);
+for(const [id,redraw] of [['userFilter',redrawUsers],['deviceFilter',redrawDevices],['activityFilter',renderActivity]]) {
+  const menu=$(id), summary=menu.querySelector('summary'), label=summary.querySelector('span');
+  const choices=[...menu.querySelectorAll('button')];
+  for(const choice of choices) choice.addEventListener('click',()=>{
+    menu.dataset.value=choice.dataset.value;
+    label.textContent=choice.textContent;
+    for(const option of choices) option.setAttribute('aria-pressed',String(option===choice));
+    menu.open=false;
+    summary.focus();
+    redraw();
+  });
+  menu.addEventListener('keydown',event=>{
+    const index=choices.indexOf(document.activeElement);
+    if(event.key==='Escape'&&menu.open) {
+      event.preventDefault();menu.open=false;summary.focus();return;
+    }
+    const step=event.key==='ArrowDown'?1:event.key==='ArrowUp'?-1:0;
+    if(!step)return;
+    event.preventDefault();
+    menu.open=true;
+    const selected=choices.findIndex(option=>option.dataset.value===menu.dataset.value);
+    const target=index<0?selected:(index+step+choices.length)%choices.length;
+    choices[target].focus();
+  });
+  menu.addEventListener('focusout',event=>{
+    if(event.relatedTarget&&!menu.contains(event.relatedTarget))menu.open=false;
+  });
+}
+document.addEventListener('pointerdown',event=>{
+  for(const menu of document.querySelectorAll('.filter-menu[open]'))if(!menu.contains(event.target))menu.open=false;
+});
+window.addEventListener('hashchange',()=>{route();window.scrollTo(0,0);});
 setInterval(()=>{if(me&&!document.hidden&&!$('editor').open&&!$('confirmation').open)refresh();},60000);
 route();refresh(true);

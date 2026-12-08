@@ -16,7 +16,7 @@ parser.add_argument('--notarized', action='store_true', help='Require an offline
 parser.add_argument('--smoke', action='store_true', help='Run owned helpers and an empty-config app on a disposable CI runner only')
 args = parser.parse_args()
 app = args.app.resolve()
-expected = {'SSHHub', 'SSHAskpass', 'SSHLoginAskpass', 'SSHKDBX', 'SSHRDP', 'SSHSerial', 'SSHTelnet', 'SSHUpdate', 'SSHWG'}
+expected = {'SSHHub', 'SSHAskpass', 'SSHLoginAskpass', 'SSHKDBX', 'SSHRDP', 'SSHSerial', 'SSHTelnet', 'SSHStream', 'SSHUpdate', 'SSHWG'}
 macos = app/'Contents/MacOS'
 assert {p.name for p in macos.iterdir()} == expected
 info = plistlib.loads((app/'Contents/Info.plist').read_bytes())
@@ -56,7 +56,7 @@ for path in app.rglob('*'):
 assert len(machos) == len(expected)
 run('/usr/bin/codesign', '--verify', '--deep', '--strict', str(app))
 run(sys.executable, 'Scripts/signing-profile.py', '--app', str(app))
-print('Universal validation passed: all 9 binaries have signed arm64/x86_64 slices; Apple Developer ID team, Hardened Runtime, secure timestamps; portable dependencies.')
+print(f'Universal validation passed: all {len(expected)} binaries have signed arm64/x86_64 slices; Apple Developer ID team, Hardened Runtime, secure timestamps; portable dependencies.')
 
 if args.notarized:
     run('/usr/bin/xcrun', 'stapler', 'validate', str(app))

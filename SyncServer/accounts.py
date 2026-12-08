@@ -1,17 +1,24 @@
 """Admin-provisioned accounts and revocable opaque sessions; no signup path."""
+import base64
+import binascii
 import hashlib
 import hmac
+import ipaddress
 import os
 from pathlib import Path
 import re
 import secrets
 import sqlite3
+import struct
 import time
 import uuid
+import zlib
 
 SESSION_LIFETIME = 30 * 86400
 NATIVE_SESSION_MAX_AGE = 90 * 86400
 SESSION_RENEWAL_WINDOW = 7 * 86400
+AVATAR_LIMIT = 128 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 class AuthError(Exception):
     pass
@@ -33,6 +40,9 @@ class Accounts:
                 salt BLOB NOT NULL, password BLOB NOT NULL,
                 role TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
                 vault TEXT UNIQUE NOT NULL, created INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS avatars(
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                tag TEXT NOT NULL, png BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS sessions(
                 digest TEXT PRIMARY KEY, user_id TEXT NOT NULL,
                 expires INTEGER NOT NULL, created INTEGER NOT NULL,
@@ -43,7 +53,7 @@ class Accounts:
                 id TEXT PRIMARY KEY, user_id TEXT NOT NULL, client_id TEXT NOT NULL,
                 name TEXT NOT NULL, kind TEXT NOT NULL, platform TEXT NOT NULL,
                 version TEXT NOT NULL, created INTEGER NOT NULL, last_seen INTEGER NOT NULL,
-                ip TEXT NOT NULL, last_sync INTEGER NOT NULL DEFAULT 0,
+                ip TEXT NOT NULL, last_sync INTEGER NOT NULL DEFAULT 0, local_ip TEXT NOT NULL DEFAULT '',
                 UNIQUE(user_id,client_id));
             CREATE TABLE IF NOT EXISTS session_details(
                 digest TEXT PRIMARY KEY REFERENCES sessions(digest) ON DELETE CASCADE,
@@ -60,6 +70,12 @@ class Accounts:
                 pushes INTEGER NOT NULL DEFAULT 0, pulls INTEGER NOT NULL DEFAULT 0,
                 errors INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day,user_id));
         ''')
+        # Serialize the additive schema change when requests open older databases concurrently.
+        if 'local_ip' not in {row[1] for row in self.db.execute('PRAGMA table_info(devices)')}:
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                if 'local_ip' not in {row[1] for row in self.db.execute('PRAGMA table_info(devices)')}:
+                    self.db.execute("ALTER TABLE devices ADD COLUMN local_ip TEXT NOT NULL DEFAULT ''")
         # Additive migration: keep the original users/sessions tables and tokens intact.
         rows = self.db.execute('SELECT s.digest,s.user_id,s.device,s.created FROM sessions s LEFT JOIN session_details d ON d.digest=s.digest WHERE d.digest IS NULL').fetchall()
         with self.db:
@@ -110,7 +126,20 @@ class Accounts:
     def text(value, limit, fallback=''):
         return re.sub(r'[\x00-\x1f\x7f]', '', value).strip()[:limit] or fallback if isinstance(value, str) else fallback
 
-    def login(self, username, password, device='SSH Hub', *, client_id=None, kind='app', platform='', version='', ip=''):
+    @staticmethod
+    def native_device_metadata(version, address):
+        if not isinstance(version, str) or not re.fullmatch(r'[0-9][0-9A-Za-z.+_-]{0,39}', version):
+            return None, None
+        try:
+            ip = ipaddress.ip_address(address or '')
+            if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local or '%' in str(ip):
+                return version, ''
+            return version, str(ip)
+        except ValueError:
+            return version, ''
+
+    def login(self, username, password, device='SSH Hub', *, client_id=None, kind='app', platform='', version='', ip='',
+              native_version=None, local_ip=None):
         name = self.username(username)
         now = int(time.time())
         attempt = self.db.execute('SELECT count,until FROM failures WHERE name=?', (name,)).fetchone()
@@ -137,6 +166,9 @@ class Accounts:
                 raise AuthError('invalid_device') from None
         client_id = client_id or str(uuid.uuid4())
         device = self.text(device, 80, 'SSH Hub')
+        native_version, local_ip = self.native_device_metadata(native_version, local_ip) if kind == 'app' else (None, None)
+        version = native_version or self.text(version, 40)
+        platform = 'macOS' if native_version else self.text(platform, 40)
         with self.db:
             self.db.execute('DELETE FROM failures WHERE name=?', (name,))
             self.db.execute('DELETE FROM sessions WHERE expires<?', (now,))
@@ -148,16 +180,18 @@ class Accounts:
                 # Retain up to 100 known devices per user, pruning only disconnected metadata.
                 if self.db.execute('SELECT count(*) FROM devices WHERE user_id=?', (row[0],)).fetchone()[0] >= 100:
                     self.db.execute('DELETE FROM devices WHERE id=(SELECT d.id FROM devices d WHERE d.user_id=? AND NOT EXISTS (SELECT 1 FROM session_details sd JOIN sessions s ON sd.digest=s.digest WHERE sd.device_id=d.id AND s.expires>?) ORDER BY d.last_seen LIMIT 1)', (row[0], now))
-                self.db.execute('INSERT INTO devices(id,user_id,client_id,name,kind,platform,version,created,last_seen,ip) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                                (device_id, row[0], client_id, device, 'web' if kind == 'web' else 'app', self.text(platform, 40), self.text(version, 40), now, now, self.text(ip, 64)))
+                self.db.execute('INSERT INTO devices(id,user_id,client_id,name,kind,platform,version,created,last_seen,ip,local_ip) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                                (device_id, row[0], client_id, device, 'web' if kind == 'web' else 'app', platform, version, now, now, self.text(ip, 64), local_ip or ''))
             else:
-                self.db.execute('UPDATE devices SET last_seen=?,ip=?,platform=?,version=? WHERE id=?', (now, self.text(ip, 64), self.text(platform, 40), self.text(version, 40), device_id))
+                self.db.execute("""UPDATE devices SET last_seen=?,ip=?,platform=COALESCE(NULLIF(?, ''),platform),
+                    version=COALESCE(NULLIF(?, ''),version), local_ip=COALESCE(?,local_ip) WHERE id=?""",
+                    (now, self.text(ip, 64), platform, version, local_ip, device_id))
             self.db.execute('INSERT INTO sessions VALUES(?,?,?,?,?)', (self.digest(token), row[0], now+SESSION_LIFETIME, now, device))
             self.db.execute('INSERT INTO session_details VALUES(?,?,?)', (self.digest(token), str(uuid.uuid4()), device_id))
             self._event(row[0], row[0], 'login', device_id)
         return {'token': token, 'expiresAt': now+SESSION_LIFETIME, 'username': name, 'role': row[3], 'vault': row[5], 'protocol': 1}
 
-    def authenticate(self, token, ip=''):
+    def authenticate(self, token, ip='', *, native_version=None, local_ip=None):
         if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{40,100}', token):
             raise AuthError('unauthorized')
         row = self.db.execute('SELECT u.id,u.username,u.role,u.vault FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.digest=? AND s.expires>? AND u.enabled=1', (self.digest(token), int(time.time()))).fetchone()
@@ -166,6 +200,12 @@ class Accounts:
         now = int(time.time())
         with self.db:
             self.db.execute('UPDATE devices SET last_seen=?,ip=CASE WHEN ?<>\'\' THEN ? ELSE ip END WHERE id=(SELECT device_id FROM session_details WHERE digest=?) AND (last_seen<? OR ip=\'\')', (now, ip, ip, self.digest(token), now-60))
+            version, address = self.native_device_metadata(native_version, local_ip)
+            if version is not None:
+                self.db.execute("""UPDATE devices SET version=?,local_ip=?,platform='macOS'
+                    WHERE kind='app' AND (version<>? OR local_ip<>? OR platform<>'macOS')
+                      AND id=(SELECT device_id FROM session_details WHERE digest=?)""",
+                    (version, address, version, address, self.digest(token)))
         return dict(zip(['id', 'username', 'role', 'vault'], row))
 
     def renew_native_session(self, token, user_id):
@@ -192,6 +232,64 @@ class Accounts:
             row = self.db.execute('SELECT s.user_id,d.device_id FROM sessions s JOIN session_details d ON d.digest=s.digest WHERE s.digest=?', (self.digest(token),)).fetchone()
             if row: self._event(row[0], row[0], 'logout', row[1])
             self.db.execute('DELETE FROM sessions WHERE digest=?', (self.digest(token),))
+
+    @staticmethod
+    def avatar_png(encoded):
+        if not isinstance(encoded, str) or len(encoded) > (AVATAR_LIMIT + 2) // 3 * 4:
+            raise AuthError('invalid_avatar')
+        try:
+            image = base64.b64decode(encoded, validate=True)
+            if not image.startswith(PNG_SIGNATURE) or len(image) > AVATAR_LIMIT:
+                raise ValueError()
+            position, row_size, height, image_data, clean = len(PNG_SIGNATURE), 0, 0, bytearray(), bytearray(PNG_SIGNATURE)
+            while position + 12 <= len(image):
+                size, kind = struct.unpack_from('!I4s', image, position)
+                end = position + size + 12
+                if end > len(image):
+                    raise ValueError()
+                value = image[position + 8:end - 4]
+                if zlib.crc32(kind + value) != struct.unpack_from('!I', image, end - 4)[0]:
+                    raise ValueError()
+                if kind == b'IHDR' and position == len(PNG_SIGNATURE) and size == 13:
+                    width, height, depth, color, compression, filtering, interlace = struct.unpack('!IIBBBBB', value)
+                    if width != height or not 1 <= width <= 160 or depth != 8 or color not in (2, 6) or any((compression, filtering, interlace)):
+                        raise ValueError()
+                    row_size = 1 + width * (3 if color == 2 else 4)
+                elif kind == b'IDAT' and row_size:
+                    image_data.extend(value)
+                elif kind == b'IEND' and size == 0 and end == len(image) and image_data:
+                    decoder = zlib.decompressobj()
+                    capacity = row_size * height
+                    scanlines = decoder.decompress(image_data, capacity + 1)
+                    if not decoder.eof or decoder.unused_data or len(scanlines) != capacity or any(byte > 4 for byte in scanlines[::row_size]):
+                        raise ValueError()
+                    return bytes(clean) + image[position:end]
+                elif not row_size or not kind[0] & 32:
+                    raise ValueError()
+                if kind in (b'IHDR', b'IDAT'):
+                    clean.extend(image[position:end])
+                position = end
+        except (ValueError, binascii.Error, zlib.error):
+            pass
+        raise AuthError('invalid_avatar')
+
+    def avatar(self, user_id):
+        return self.db.execute('SELECT tag,png FROM avatars WHERE user_id=?', (user_id,)).fetchone()
+
+    def avatar_tag(self, user_id):
+        row = self.db.execute('SELECT tag FROM avatars WHERE user_id=?', (user_id,)).fetchone()
+        return row[0] if row else None
+
+    def set_avatar(self, user_id, value):
+        with self.db:
+            if value is None:
+                self.db.execute('DELETE FROM avatars WHERE user_id=?', (user_id,))
+                return None
+            png = self.avatar_png(value)
+            tag = hashlib.sha256(png).hexdigest()
+            self.db.execute("""INSERT INTO avatars(user_id,tag,png) VALUES(?,?,?)
+                ON CONFLICT(user_id) DO UPDATE SET tag=excluded.tag,png=excluded.png""", (user_id, tag, png))
+            return tag
 
     def list(self):
         rows = self.db.execute('SELECT id,username,role,enabled,created FROM users ORDER BY username').fetchall()
@@ -287,11 +385,11 @@ class Accounts:
 
     def devices(self, user=None, token=''):
         now = int(time.time())
-        rows = self.db.execute('''SELECT d.id,d.user_id,u.username,d.name,d.kind,d.platform,d.version,d.created,d.last_seen,d.ip,d.last_sync,
+        rows = self.db.execute('''SELECT d.id,d.user_id,u.username,d.name,d.kind,d.platform,d.version,d.created,d.last_seen,d.ip,d.local_ip,d.last_sync,
             (SELECT count(*) FROM session_details sd JOIN sessions s ON s.digest=sd.digest WHERE sd.device_id=d.id AND s.expires>?),
             EXISTS(SELECT 1 FROM session_details sd WHERE sd.device_id=d.id AND sd.digest=?)
             FROM devices d JOIN users u ON u.id=d.user_id WHERE (? IS NULL OR d.user_id=?) ORDER BY d.last_seen DESC LIMIT 10000''', (now, self.digest(token), user, user)).fetchall()
-        keys = ['id','userId','username','name','kind','platform','version','created','lastSeen','ip','lastSync','sessions','current']
+        keys = ['id','userId','username','name','kind','platform','version','created','lastSeen','ip','localIP','lastSync','sessions','current']
         return [dict(zip(keys, row)) for row in rows]
 
     def activity(self, user=None, limit=100):

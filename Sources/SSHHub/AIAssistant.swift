@@ -341,7 +341,8 @@ enum AssistantAPI {
     #endif
 }
 enum AssistantHTTPError: Error, LocalizedError, Equatable {
-    case limit, redirect, certificate, transport, timeout, localUnavailable
+    case limit, redirect, certificate, transport, timeout
+    case localUnavailable(String)
     case http(Int)
     var errorDescription: String? {
         switch self {
@@ -349,7 +350,7 @@ enum AssistantHTTPError: Error, LocalizedError, Equatable {
         case .redirect: return "API ИИ перенаправляет запрос. Текст и ключ не переданы новому адресу."
         case .certificate: return "Сертификат API ИИ не прошёл проверку macOS. Проверь сеть и доверие сертификатам."
         case .transport: return "Не удалось связаться с API ИИ. Проверь подключение к интернету."
-        case .localUnavailable: return "Локальный API ИИ недоступен. Запусти Ollama или API-сервер выбранной модели и проверь адрес и порт."
+        case .localUnavailable(let address): return "Локальный API по адресу \(address) не отвечает. Укажи порт из настроек выбранного сервера."
         case .timeout: return "API ИИ не ответил за отведённое время."
         case .http(401): return "Ключ API отклонён."
         case .http(403): return "API ИИ отклонил доступ проекта или региона."
@@ -419,7 +420,10 @@ private final class AssistantHTTP: NSObject, URLSessionDataDelegate, @unchecked 
             if error.domain == NSURLErrorDomain, [NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateHasUnknownRoot, NSURLErrorServerCertificateNotYetValid, NSURLErrorSecureConnectionFailed].contains(error.code) { mapped = AssistantHTTPError.certificate }
             else if error.code == NSURLErrorTimedOut { mapped = AssistantHTTPError.timeout }
             else if error.code == NSURLErrorCancelled { mapped = CancellationError() }
-            else if task.originalRequest?.url?.host.map(AssistantEndpoint.isLiteralLoopback) == true { mapped = AssistantHTTPError.localUnavailable }
+            else if let url = task.originalRequest?.url, let host = url.host, AssistantEndpoint.isLiteralLoopback(host) {
+                let port = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
+                mapped = AssistantHTTPError.localUnavailable(host + ":" + String(port))
+            }
             else { mapped = AssistantHTTPError.transport }
             finish(.failure(mapped))
         } else { lock.lock(); let data = self.data; lock.unlock(); finish(.success(data)) }

@@ -140,7 +140,7 @@ enum RecordAction: String, CaseIterable, Identifiable {
         case .inside: return "Во вкладке SSH Hub"
         case .browser: return entry.transport?.tunnel == nil ? "Браузер по умолчанию" : "Напрямую, без SSH-туннеля"
         case .connect:
-            if entry.recordKind?.isStream == true { return "Видеопоток в IINA" }
+            if entry.recordKind?.isStream == true { return "Просмотр видео во вкладке" }
             return entry.canSSH ? "Консоль SSH" : entry.recordKind?.title ?? "Сеанс"
         case .sftp: return "Файлы сервера"
         case .logs: return "Захват, поиск и анализ"

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Private HTTP upstream for NPM's HTTPS virtual host. No registration API."""
+import base64
 from collections import defaultdict
 import fcntl
 import hashlib
@@ -9,6 +10,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import threading
@@ -143,14 +145,23 @@ class Handler(BaseHTTPRequestHandler):
                 raise AuthError('unauthorized') from None
             if write and (self.headers.get('Origin') != self.server.origin or self.headers.get('X-SSH-Hub-CSRF') != hashlib.sha256(('csrf:'+token).encode()).hexdigest()):
                 raise AuthError('csrf')
-        return token, accounts.authenticate(token, self.client_ip())
+        native = authorization.startswith('Bearer ') and self.headers.get('Origin') is None
+        return token, accounts.authenticate(token, self.client_ip(),
+            native_version=self.headers.get('X-SSH-Hub-App-Version') if native else None,
+            local_ip=self.headers.get('X-SSH-Hub-Local-IP') if native else None)
 
     def do_GET(self):
         if not self.trusted():
             self.fail(403, 'proxy_required'); return
         if self.path == '/':
             self.respond(200, Path(__file__).with_name('index.html').read_bytes(), html=True); return
-        assets = {'/assets/app.css': ('app.css', 'text/css; charset=utf-8'), '/assets/app.js': ('app.js', 'text/javascript; charset=utf-8')}
+        assets = {
+            '/assets/app.css': ('app.css', 'text/css; charset=utf-8'),
+            '/assets/app.js': ('app.js', 'text/javascript; charset=utf-8'),
+            '/assets/brand-dark.png': ('brand-dark.png', 'image/png'),
+            '/assets/brand-light.png': ('brand-light.png', 'image/png'),
+            '/assets/brand-icon.png': ('brand-icon.png', 'image/png'),
+        }
         if self.path in assets:
             name, mime = assets[self.path]
             self.respond(200, Path(__file__).with_name(name).read_bytes(), content_type=mime); return
@@ -163,7 +174,20 @@ class Handler(BaseHTTPRequestHandler):
                 account = {**user, 'csrf': hashlib.sha256(('csrf:'+token).encode()).hexdigest()}
                 if self.headers.get('Authorization', '').startswith('Bearer '):
                     account['expiresAt'] = accounts.renew_native_session(token, user['id'])
+                account['avatarTag'] = accounts.avatar_tag(user['id'])
                 self.respond(200, account)
+            elif self.path == '/api/v1/avatar':
+                avatar = accounts.avatar(user['id'])
+                self.respond(200, {'avatarTag': avatar[0], 'png': base64.b64encode(avatar[1]).decode()} if avatar else {})
+            elif (avatar_match := re.fullmatch(r'/api/v1/avatar/([0-9a-f-]{36})(?:\?v=[0-9a-f]{64})?', self.path)):
+                target = avatar_match[1]
+                if target != user['id'] and user['role'] != 'admin':
+                    self.fail(404, 'not_found'); return
+                avatar = accounts.avatar(target)
+                if avatar:
+                    self.respond(200, avatar[1], content_type='image/png')
+                else:
+                    self.fail(404, 'not_found')
             elif self.path == '/api/admin/users' and user['role'] == 'admin':
                 self.respond(200, {'users': accounts.list()})
             elif self.path in ('/api/v1/dashboard', '/api/admin/dashboard'):
@@ -194,20 +218,27 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     result = accounts.login(value.get('username'), value.get('password'), value.get('device', 'SSH Hub'),
                                             client_id=value.get('deviceId'), kind='web' if self.headers.get('Origin') == self.server.origin else 'app',
-                                            platform=value.get('platform', ''), version=value.get('clientVersion', ''), ip=self.client_ip())
+                                            platform=value.get('platform', ''), version=value.get('clientVersion', ''), ip=self.client_ip(),
+                                            native_version=self.headers.get('X-SSH-Hub-App-Version'), local_ip=self.headers.get('X-SSH-Hub-Local-IP'))
                 finally:
                     self.server.login_workers.release()
                 payload = {k:v for k,v in result.items() if k != 'token'} if self.headers.get('Origin') == self.server.origin else result
                 self.respond(200, payload, cookie='ssh_hub_session='+result['token']+'; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000')
                 return
             # Unknown endpoints include /register: provisioning is admin-only.
-            if self.path not in ('/api/v1/logout', '/api/v1/rpc', '/api/v1/password', '/api/v1/devices/rename', '/api/v1/devices/revoke', '/api/v1/sessions/revoke',
+            if self.path not in ('/api/v1/logout', '/api/v1/rpc', '/api/v1/password', '/api/v1/avatar', '/api/v1/devices/rename', '/api/v1/devices/revoke', '/api/v1/sessions/revoke',
                                  '/api/admin/users', '/api/admin/users/enable', '/api/admin/users/role', '/api/admin/users/password', '/api/admin/users/revoke'):
                 self.fail(404, 'not_found'); return
             token, user = self.authenticate(accounts, write=True)
             if self.path == '/api/v1/logout':
                 accounts.logout(token)
                 self.respond(200, {'ok': True}, cookie='ssh_hub_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0')
+            elif self.path == '/api/v1/avatar':
+                if self.headers.get('Origin') is not None or not self.headers.get('Authorization', '').startswith('Bearer '):
+                    self.fail(403, 'native_client_required'); return
+                if set(value) != {'png'}:
+                    self.fail(400, 'invalid_avatar'); return
+                self.respond(200, {'avatarTag': accounts.set_avatar(user['id'], value['png'])})
             elif self.path == '/api/v1/rpc':
                 if value.get('op') != 'status' and value.get('vault') != user['vault']:
                     self.fail(403, 'vault_forbidden'); return
