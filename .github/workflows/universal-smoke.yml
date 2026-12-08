@@ -52,6 +52,8 @@ jobs:
           ditto -x -k --norsrc --noextattr "$RUNNER_TEMP/payload/SSH-Hub-macOS.zip" "$RUNNER_TEMP/payload"
       - name: Validate both slices and execute natively
         run: python3 Tests/UniversalBuildTests.py "$RUNNER_TEMP/payload/SSH Hub.app" --smoke --notarized
+      - name: Native RTSP and RTSPS playback
+        run: python3 Tests/StreamIntegrationTests.py "$RUNNER_TEMP/payload/SSH Hub.app/Contents/MacOS/SSHStream"
       - name: Native defaults, Developer ID status and updater tests
         shell: bash
         run: |
