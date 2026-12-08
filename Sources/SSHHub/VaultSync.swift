@@ -157,12 +157,13 @@ final class VaultSyncClient: VaultSyncTransport, @unchecked Sendable {
         let data = try await request.run(url: url, token: token, data: input, timeout: timeout)
         guard let response = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw VaultError.message("Некорректный ответ сервера.") }; return response
     }
-    func checkConnection() async throws {
+    func checkConnection() async throws -> Double? {
         guard token != nil else { throw VaultCloudAuthenticationRequired() }
         let account = try await api("api/v1/me", fields: nil)
         guard let vault = account["vault"] as? String, UUID(uuidString: vault) == endpoint.vault else {
-            throw VaultCloudAuthenticationRequired()
+            throw VaultError.message("Сервер вернул другую облачную базу.")
         }
+        return account["expiresAt"] as? Double
     }
     func login(username: String, password: String) async throws -> VaultCloudSession {
         let response = try await api("api/v1/login", fields: ["username": username, "password": password, "device": "SSH Hub · macOS"])

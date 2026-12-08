@@ -5,7 +5,7 @@ import ServiceManagement
 private enum AppSettingsSection: String, CaseIterable, Identifiable {
     case connections, appearance, wireGuard, keePass, workspace, mcp, startup, updates, transfer, security
     var id: String { rawValue }
-    var title: String { switch self { case .mcp: return "MCP"; case .appearance: return "Внешний вид"; case .wireGuard: return "WireGuard"; case .keePass: return "KeePass"; case .security: return "Авторизация"; case .connections: return "Подключения"; case .workspace: return "Рабочая область"; case .startup: return "Запуск"; case .updates: return "Обновления"; case .transfer: return "Перенос данных" } }
+    var title: String { switch self { case .mcp: return "MCP"; case .appearance: return "Внешний вид"; case .wireGuard: return "WireGuard и AmneziaWG"; case .keePass: return "KeePass"; case .security: return "Авторизация"; case .connections: return "Подключения"; case .workspace: return "Рабочая область"; case .startup: return "Запуск"; case .updates: return "Обновления"; case .transfer: return "Перенос данных" } }
     var icon: String { switch self { case .mcp: return "puzzlepiece.extension"; case .appearance: return "paintbrush"; case .wireGuard: return "network.badge.shield.half.filled"; case .keePass: return "lock.rectangle.stack"; case .security: return "lock.shield"; case .connections: return "network"; case .workspace: return "rectangle.split.2x1"; case .startup: return "power"; case .updates: return "arrow.triangle.2.circlepath"; case .transfer: return "externaldrive" } }
 }
 

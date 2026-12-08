@@ -18,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	awgConn "github.com/amnezia-vpn/amneziawg-go/v3/conn"
+	awgDevice "github.com/amnezia-vpn/amneziawg-go/v3/device"
+	awgNetstack "github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
@@ -56,6 +59,69 @@ func TestConfig(t *testing.T) {
 		t.Fatal("invalid host")
 	}
 }
+
+func TestAmnezia31(t *testing.T) {
+	clientPrivate, clientPublic := keys(t)
+	serverPrivate, serverPublic := keys(t)
+	headerKey, _ := keys(t)
+	fields := "Jc=3\nJmin=20\nJmax=80\nS1=16\nS2=16\nS3=16\nS4=16\n" +
+		"H1=100-199\nH2=200-299\nH3=300-399\nH4=400-499\nI1=<b 0xaabb><r 20>\n" +
+		"HeaderProtectionKey=" + headerKey + "\nContentPaddingAddition=8-24\nRandomTrailers=true\nDisableCookies=true\n"
+	port := udpPort(t)
+	clientText := strings.Replace(clientConfig(clientPrivate, serverPublic, port), "[Peer]", fields+"[Peer]", 1) + "PersistentKeepalive=20-25\n"
+	c, err := parse(clientText)
+	if err != nil || !c.Amnezia || validateAmnezia(c) != nil {
+		t.Fatal("valid AWG 3.1 configuration rejected", err)
+	}
+	for _, invalid := range []string{
+		strings.Replace(clientText, "I1=<b 0xaabb><r 20>", "I1=<r 1000000000>", 1),
+		strings.Replace(clientText, "S1=16", "S1=8", 1),
+		strings.Replace(clientText, "H1=100-199", "H1=200-300", 1),
+	} {
+		parsed, err := parse(invalid)
+		if err == nil && validateAmnezia(parsed) == nil {
+			t.Fatal("invalid AWG parameters accepted")
+		}
+	}
+
+	binary := os.Getenv("SSH_HUB_WG_HELPER")
+	if binary == "" {
+		return
+	}
+	serverText := fmt.Sprintf("[Interface]\nPrivateKey=%s\nAddress=10.77.0.1/32\nListenPort=%d\n%s[Peer]\nPublicKey=%s\nEndpoint=127.0.0.1:1\nAllowedIPs=10.77.0.2/32\n", serverPrivate, port, fields, clientPublic)
+	serverConfig, err := parse(serverText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel, network, err := awgNetstack.CreateNetTUN(serverConfig.Addresses, nil, serverConfig.MTU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := awgDevice.NewDevice(tunnel, awgConn.NewDefaultBind(), awgDevice.NewLogger(awgDevice.LogLevelSilent, ""))
+	defer server.Close()
+	if err := server.IpcSet(serverConfig.IPC); err != nil {
+		t.Fatal("could not configure owned AWG server")
+	}
+	if err := server.Up(); err != nil {
+		t.Fatal("could not start owned AWG server")
+	}
+	listener, err := network.ListenTCPAddrPort(netip.MustParseAddrPort("10.77.0.1:8080"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		if stream, err := listener.Accept(); err == nil {
+			defer stream.Close()
+			io.WriteString(stream, "owned-awg-31")
+		}
+	}()
+	proxy := client(t, binary, clientText)
+	if got := viaSOCKS(t, proxy.port, "10.77.0.1"); got != "owned-awg-31" {
+		t.Fatal("expected data through the AWG 3.1 tunnel")
+	}
+}
+
 func udpPort(t *testing.T) int {
 	p, e := net.ListenPacket("udp4", "127.0.0.1:0")
 	if e != nil {

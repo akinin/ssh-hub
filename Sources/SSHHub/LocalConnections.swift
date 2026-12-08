@@ -96,6 +96,11 @@ struct LocalConnectionRecord: Codable, Identifiable, Equatable {
         if let error = transport?.validation { return error }
         if transport?.wireGuardID != nil { do { try WireGuardRecordValidation.check(kind: kind, tunnel: transport?.tunnel) } catch { return error.localizedDescription } }
         if kind == .ssh { return draft.validation(existing: []) }
+        if kind.isStream {
+            guard kind.streamURL(website) != nil else { return "Укажи адрес потока \(kind.rawValue):// без логина и пароля." }
+            guard transport?.tunnel == nil else { return "Поток открывается в медиаплеере. SSH-туннели для этого типа записи недоступны." }
+            return nil
+        }
         if kind.isWeb || kind == .webdav, !Self.validWebsite(website) { return "Укажи полный адрес: https://example.com." }
         if let error = transport?.validation { return error }
         if kind.isWeb, user.utf8.count > 1024 || user.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) { return "Логин сайта должен занимать одну строку, до 1024 байт." }
@@ -120,7 +125,10 @@ struct LocalConnectionRecord: Codable, Identifiable, Equatable {
         return true
     }
     func entry(config: URL, privateConfig: URL, alias: SSHAlias? = nil) -> SSHAlias {
-        var options = alias?.options ?? [SSHOption(key: "HostName", value: host), SSHOption(key: "User", value: user), SSHOption(key: "Port", value: port)]
+        let stream = kind.streamURL(website)
+        let address = stream?.host ?? host
+        let connectionPort = stream.map { $0.port.map(String.init) ?? kind.defaultPort } ?? port
+        var options = alias?.options ?? [SSHOption(key: "HostName", value: address), SSHOption(key: "User", value: user), SSHOption(key: "Port", value: connectionPort)]
         if alias == nil {
             if !identity.isEmpty { options.append(SSHOption(key: "IdentityFile", value: identity)); if preserveIdentitiesOnly != true { options.append(SSHOption(key: "IdentitiesOnly", value: "yes")) } }
             if !jump.isEmpty { options.append(SSHOption(key: "ProxyJump", value: jump)) }

@@ -515,6 +515,28 @@ import ConsoleSupport
         } catch { self.error = error.localizedDescription }
     }
     func connect(_ entry: SSHAlias, newSession: Bool = false) {
+        if let kind = entry.recordKind, kind.isStream {
+            guard !endingWorkspace, !AppAccess.shared.locked else { return }
+            guard let arguments = entry.website.flatMap(kind.streamPlayerArguments) else { error = "Некорректный адрес видеопотока."; return }
+            let workspace = NSWorkspace.shared
+            guard let player = workspace.urlForApplication(withBundleIdentifier: "com.colliderli.iina") else {
+                error = "Для открытия \(kind.title) установи IINA."; return
+            }
+            if !entry.isQuickConnection { selected = entry.id }
+            let launch = NSWorkspace.OpenConfiguration()
+            launch.createsNewApplicationInstance = true
+            launch.arguments = arguments
+            workspace.openApplication(at: player, configuration: launch) { [weak self] _, failure in
+                Task { @MainActor in
+                    guard let self, !self.endingWorkspace, !AppAccess.shared.locked else { return }
+                    if failure != nil { self.error = "Не удалось открыть поток в IINA."; return }
+                    if !entry.isQuickConnection, let historyKind = ConnectionKind(rawValue: kind.rawValue) {
+                        self.recordConnection(entry, kind: historyKind)
+                    }
+                }
+            }
+            return
+        }
         if let kind = entry.recordKind, kind.isSession && kind != .ssh && kind != .serial {
             selected = entry.id
             if kind.isConsole {

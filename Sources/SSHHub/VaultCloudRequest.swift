@@ -56,7 +56,11 @@ final class VaultCloudRequest: NSObject, URLSessionDataDelegate, @unchecked Send
         if stopped { continuation.resume(throwing: CancellationError()) }
         else if oversized { continuation.resume(throwing: VaultError.message("Ответ сервера превышает допустимый размер.")) }
         else if error != nil { continuation.resume(throwing: VaultError.message("Не удалось подключиться по HTTPS. Проверь сеть/VPN, DNS и сертификат сервера.")) }
-        else if status == 401 { continuation.resume(throwing: VaultCloudAuthenticationRequired()) }
+        else if status == 401,
+                let response = (try? JSONSerialization.jsonObject(with: output)) as? [String: Any],
+                response["error"] as? String == "unauthorized" {
+            continuation.resume(throwing: VaultCloudAuthenticationRequired())
+        }
         else if status == 429 { continuation.resume(throwing: VaultError.message("Слишком много попыток. Повтори вход позже.")) }
         else if !(200...299).contains(status) { continuation.resume(throwing: VaultError.message("Сервер отклонил действие (HTTP \(status)).")) }
         else { continuation.resume(returning: output) }

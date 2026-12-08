@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 
 from accounts import Accounts, AuthError
@@ -66,6 +67,33 @@ class CloudTests(unittest.TestCase):
         # The owner cannot disable their own account, even with valid CSRF.
         self.assertEqual(self.request('/api/admin/users/enable', {'id':self.admin['id'],'enabled':False}, headers=headers)[0], 400)
         self.assertEqual(self.request('/api/v1/login', {'username':'owner','password':self.password}, headers={'Origin':'https://foreign.invalid'})[0], 403)
+
+    def test_native_session_renewal_respects_age_browser_and_revocation(self):
+        native = self.accounts.login('fixture', self.password)['token']
+        browser = self.accounts.login('fixture', self.password, kind='web')['token']
+        now = int(time.time())
+        native_digest = self.accounts.digest(native)
+        browser_digest = self.accounts.digest(browser)
+        with self.accounts.db:
+            self.accounts.db.execute('UPDATE sessions SET expires=? WHERE digest IN (?,?)',
+                                     (now+60, native_digest, browser_digest))
+        status, response, _ = self.request('/api/v1/me', token=native)
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(response['expiresAt'], now+30*86400)
+        _, response, _ = self.request('/api/v1/me', headers={'Cookie':'ssh_hub_session='+browser})
+        self.assertNotIn('expiresAt', response)
+        _, response, _ = self.request('/api/v1/me', token=browser)
+        self.assertEqual(response['expiresAt'], now+60)
+        with self.accounts.db:
+            self.accounts.db.execute('UPDATE sessions SET expires=?,created=? WHERE digest=?',
+                                     (now+60, now-89*86400, native_digest))
+        _, response, _ = self.request('/api/v1/me', token=native)
+        self.assertEqual(response['expiresAt'], now+86400)
+        with self.accounts.db:
+            self.accounts.db.execute('UPDATE sessions SET expires=? WHERE digest=?', (now-1, native_digest))
+        self.assertEqual(self.request('/api/v1/me', token=native)[0], 401)
+        self.accounts.logout(browser)
+        self.assertEqual(self.request('/api/v1/me', token=browser)[0], 401)
 
     def test_disable_and_password_reset_revoke_sessions(self):
         account = self.accounts.create('revocation', self.password)

@@ -5,7 +5,7 @@ build_dir="${1:-build}"
 mkdir -p "$build_dir"
 build_dir="${build_dir:A}"
 go_bin="${SSH_HUB_GO:-$(command -v go || true)}"
-[[ -n "$go_bin" ]] || { echo 'Нужен Go 1.24+ для сборки WireGuard (пользователю приложения Go не нужен).' >&2; exit 1; }
+[[ -n "$go_bin" ]] || { echo 'Нужен Go 1.25+ для сборки WireGuard и AmneziaWG (пользователю приложения Go не нужен).' >&2; exit 1; }
 cd WireGuardHelper
 mkdir -p "$build_dir/wg-arm64" "$build_dir/wg-x86_64"
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 "$go_bin" build -mod=vendor -trimpath -ldflags='-s -w' -o "$build_dir/wg-arm64/SSHWG" .

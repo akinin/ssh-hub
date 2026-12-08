@@ -139,7 +139,9 @@ enum RecordAction: String, CaseIterable, Identifiable {
         case .delete: return "Удалить с подтверждением"
         case .inside: return "Во вкладке SSH Hub"
         case .browser: return entry.transport?.tunnel == nil ? "Браузер по умолчанию" : "Напрямую, без SSH-туннеля"
-        case .connect: return entry.canSSH ? "Консоль SSH" : entry.recordKind?.title ?? "Сеанс"
+        case .connect:
+            if entry.recordKind?.isStream == true { return "Видеопоток в IINA" }
+            return entry.canSSH ? "Консоль SSH" : entry.recordKind?.title ?? "Сеанс"
         case .sftp: return "Файлы сервера"
         case .logs: return "Захват, поиск и анализ"
         case .inventory: return "Оборудование и сведения"

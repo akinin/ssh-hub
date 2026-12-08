@@ -34,7 +34,7 @@ struct ConsoleLaunch {
 
 
 struct QuickConnectionTarget {
-    static let kinds: [RecordKind] = [.ssh, .rdp, .vnc, .web, .telnet, .ftp, .ftps, .webdav]
+    static let kinds: [RecordKind] = [.ssh, .rdp, .vnc, .web, .telnet, .ftp, .ftps, .webdav, .rtsp, .rtsps]
     let host: String
     let port: UInt16
     let user: String?
@@ -55,6 +55,13 @@ struct QuickConnectionTarget {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.kinds.contains(kind), !text.isEmpty, text.utf8.count <= 2048,
               !text.contains(where: { $0.isWhitespace || $0.isNewline || $0 == "\0" }) else { throw ConfigError.message("Укажи IP или имя узла без пробелов.") }
+        if kind.isStream {
+            guard let url = kind.streamURL(text), let host = url.host,
+                  let port = UInt16(url.port.map(String.init) ?? kind.defaultPort) else {
+                throw ConfigError.message("Укажи полный адрес \(kind.rawValue):// без логина и пароля.")
+            }
+            self.host = host; self.port = port; user = nil; website = url.absoluteString; return
+        }
         if kind.isWeb || kind == .webdav {
             let address = text.contains("://") ? text : "https://" + text
             guard LocalConnectionRecord.validWebsite(address), let url = URL(string: address), let host = url.host,
@@ -87,7 +94,8 @@ struct QuickConnectionTarget {
         let address = host.contains(":") && !host.hasPrefix("[") ? "[" + host + "]" : host
         let account = user.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? user
         let target: String
-        if kind.isWeb { target = website ?? "https://" + address }
+        if kind.isStream { target = website ?? kind.rawValue + "://" + address }
+        else if kind.isWeb { target = website ?? "https://" + address }
         else if kind == .webdav { target = "webdav:" + account + "@" + (website ?? "https://" + address) }
         else { target = kind.rawValue + "://" + ((kind == .ssh || kind.hasPassword) ? account + "@" : "") + address + ":" + String(port) }
         return SSHAlias(name: target, source: config, line: 0,

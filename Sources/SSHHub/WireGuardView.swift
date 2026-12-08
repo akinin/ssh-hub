@@ -179,6 +179,7 @@ struct WireGuardProfilesView: View {
         VStack(alignment: .leading, spacing: 10) {
             Label(workspace.statistics[profile.id]?.title ?? (workspace.runtime.running(profile.id) ? "Туннель запущен" : "Отключён"), systemImage: workspace.statistics[profile.id]?.connected == true ? "checkmark.circle.fill" : "circle")
                 .foregroundStyle(workspace.statistics[profile.id]?.connected == true ? Color.green : .secondary)
+            if profile.amnezia == true { Text("AmneziaWG").font(.caption).foregroundStyle(.secondary) }
             Text(profile.addresses.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             if let stats = workspace.statistics[profile.id] {
                 Text(stats.speed).font(.callout.monospacedDigit())
@@ -285,7 +286,7 @@ private struct WireGuardImportView: View {
             TextField("Название VPN", text: $name).textFieldStyle(.roundedBorder)
             HStack { Button("Выбрать .conf…") { choose() }; Text(filename.isEmpty ? "Файл не выбран" : filename).font(.caption).foregroundStyle(.secondary) }
             if profile != nil { Text("Для переименования достаточно изменить название. Замена .conf отключит этот VPN; привязки записей сохранятся.").font(.caption).foregroundStyle(.secondary) }
-            Text("Поддерживаются Address, PrivateKey, DNS, MTU, ListenPort и Peer: PublicKey, PresharedKey, Endpoint, AllowedIPs, PersistentKeepalive. Проверка не подключается к VPN.").font(.caption).foregroundStyle(.secondary)
+            Text("Импортируй .conf WireGuard или AmneziaWG 3.1. При импорте приложение проверяет конфигурацию без подключения к VPN.").font(.caption).foregroundStyle(.secondary)
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             HStack { Button("Отмена") { data = nil; dismiss() }.disabled(workspace.busy); Spacer(); if workspace.busy { ProgressView().controlSize(.small) }; Button(profile == nil ? "Импортировать" : "Сохранить") { Task { do { try await workspace.saveProfile(profile, name: name, data: data); self.data = nil; dismiss() } catch { self.error = error.localizedDescription } } }.buttonStyle(.borderedProminent).disabled((profile == nil && data == nil) || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || workspace.busy) }
         }.padding(22).frame(width: 600).onDisappear { data = nil }

@@ -11,6 +11,7 @@ struct WireGuardProfile: Codable, Equatable, Identifiable {
     var addresses: [String]
     var peers: Int
     var secretID: UUID? = nil
+    var amnezia: Bool? = nil
     var keyID: UUID { secretID ?? id }
 }
 struct WireGuardDocument: Codable, Equatable {
@@ -407,7 +408,7 @@ final class WireGuardRuntime: @unchecked Sendable {
             profile = try await Task.detached {
                 let checker = try WireGuardWorker(helper: helper); defer { checker.stop() }
                 let summary = try checker.exchange(["op": "validate", "config": config])
-                return WireGuardProfile(name: name, digest: SharedCredentialRepository.digest(config), addresses: summary["addresses"] as? [String] ?? [], peers: summary["peers"] as? Int ?? 0)
+                return WireGuardProfile(name: name, digest: SharedCredentialRepository.digest(config), addresses: summary["addresses"] as? [String] ?? [], peers: summary["peers"] as? Int ?? 0, amnezia: (summary["amnezia"] as? Bool) == true ? true : nil)
             }.value
         } else if let existing { profile = existing; profile.name = name }
         else { throw ConfigError.message("Выбери файл конфигурации.") }

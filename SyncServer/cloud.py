@@ -160,7 +160,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             token, user = self.authenticate(accounts)
             if self.path == '/api/v1/me':
-                self.respond(200, {**user, 'csrf': hashlib.sha256(('csrf:'+token).encode()).hexdigest()})
+                account = {**user, 'csrf': hashlib.sha256(('csrf:'+token).encode()).hexdigest()}
+                if self.headers.get('Authorization', '').startswith('Bearer '):
+                    account['expiresAt'] = accounts.renew_native_session(token, user['id'])
+                self.respond(200, account)
             elif self.path == '/api/admin/users' and user['role'] == 'admin':
                 self.respond(200, {'users': accounts.list()})
             elif self.path in ('/api/v1/dashboard', '/api/admin/dashboard'):

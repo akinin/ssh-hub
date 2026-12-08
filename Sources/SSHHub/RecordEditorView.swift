@@ -410,7 +410,7 @@ struct RecordEditorView: View {
     private var editorSections: [RecordEditorSection] {
         var sections: [RecordEditorSection] = [.general, .connection]
         if kind == .ssh { sections.append(.key) }
-        if [.ssh, .rdp, .vnc, .website, .web, .telnet, .ftp, .ftps, .webdav, .mosh, .adb].contains(kind) { sections.append(.availability) }
+        if kind.isStream || [.ssh, .rdp, .vnc, .website, .web, .telnet, .ftp, .ftps, .webdav, .mosh, .adb].contains(kind) { sections.append(.availability) }
         if kind.isConsole { sections.append(.commands) }
         sections += [.mfa, .licenses, .payments]; if kind.isWeb { sections.append(.certificates) }
         return sections
@@ -437,6 +437,10 @@ struct RecordEditorView: View {
 
                 } else if kind == .serial { SerialSettingsFields(settings: Binding(get: { record.serial ?? SerialSettings() }, set: { record.serial = $0 })) }
                 else if kind.isWeb { webFields }
+                else if kind.isStream {
+                    RecordFieldRow("Адрес потока") { TextField(kind.rawValue + "://camera.example.com/stream", text: $record.website).textFieldStyle(.roundedBorder).accessibilityIdentifier("recordStreamURL") }
+                    Text("Поток открывается в IINA. Укажи адрес без логина и пароля.").font(.caption).foregroundStyle(.secondary)
+                }
                 else if kind.isSession { transportFields }
                 else { Text("Добавь инструкции в документации и файлы во вложениях после сохранения записи.").foregroundStyle(.secondary) }
                 if [.rdp, .vnc].contains(kind) || kind.isWeb { tunnelFields }

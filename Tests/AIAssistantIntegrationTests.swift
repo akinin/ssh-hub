@@ -109,10 +109,12 @@ import Foundation
         try profiles.removeModelProfile(localID!); try profiles.validate()
         try check(profiles.selectedModelProfileID != localID && profiles.selectedModelProfile != nil, "deleting selected connection chooses an existing connection")
         var ollama = AssistantSettings(model: "ollama-fixture", provider: .ollama)
-        for bad in ["http://localhost:11434", "http://192.0.2.10:11434", "http://127.0.0.1:0", "https://user:password@example.test", "https://example.test?token=secret", "https://example.test#fragment", "http://127.0.0.1:11434/api"] {
+        for bad in ["http://localhost.example.test:11434", "http://192.0.2.10:11434", "http://127.0.0.1:0", "https://user:password@example.test", "https://example.test?token=secret", "https://example.test#fragment", "http://127.0.0.1:11434/api/tags"] {
             ollama.endpoint = bad; try rejects({ try ollama.validate() }, "unsafe Ollama endpoint rejected")
         }
         for valid in ["http://127.0.0.1:11434", "http://127.0.0.2:11434", "http://[::1]:11434", "https://ollama.example.test"] { ollama.endpoint = valid; try ollama.validate() }
+        ollama.endpoint = "http://localhost:11434/api/"
+        try check(try AssistantEndpoint(settings: ollama).url(["api", "tags"]).absoluteString == "http://127.0.0.1:11434/api/tags", "localhost and Ollama API path canonicalized")
         ollama.endpoint = "HTTPS://LOCALMODEL.EXAMPLE.TEST:443/"
         var same = ollama; same.endpoint = "https://localmodel.example.test"
         try check(ollama.keychainAccount(scope: "scope") == same.keychainAccount(scope: "scope"), "canonical Ollama endpoint keeps binding")
@@ -120,6 +122,12 @@ import Foundation
         try check(ollama.keychainAccount(scope: "scope") != same.keychainAccount(scope: "scope"), "Ollama endpoint changes secret binding")
         var compatible = AssistantSettings(model: "compatible-fixture", provider: .compatible)
         try check(compatible.endpointString == "http://127.0.0.1:8000/v1" && !compatible.needsKey, "compatible default independent from Ollama and Claude gateways")
+        for provider in [AssistantProvider.mtplx, .omlx] {
+            let settings = AssistantSettings(model: "local-fixture", provider: provider)
+            try check(try AssistantEndpoint(settings: settings).url(["models"]).absoluteString == "http://127.0.0.1:8000/v1/models", "named local provider model listing")
+            try check(try AssistantAPI.parseModels(Data(#"{"data":[{"id":"local-fixture"}]}"#.utf8), provider: provider) == ["local-fixture"], "named local provider compatible response")
+            try check(settings.keychainAccount(scope: "scope") != compatible.keychainAccount(scope: "scope"), "named local provider credentials isolated")
+        }
         compatible.endpoint = "https://localmodel.example.test/v1/"
         try check(try AssistantEndpoint(settings: compatible).url(["chat", "completions"]).absoluteString == "https://localmodel.example.test/v1/chat/completions", "compatible base path normalized once")
         compatible.endpoint = "https://localmodel.example.test"
@@ -156,6 +164,14 @@ import Foundation
         let ollamaModels = try await AssistantAPI.models(settings: ollama)
         let compatibleModels = try await AssistantAPI.models(settings: compatible)
         try check(ollamaModels == ["ollama-fixture:latest"] && compatibleModels == ["compatible-fixture"], "explicit GET model lists from their own provider routes")
+        for provider in [AssistantProvider.mtplx, .omlx] {
+            var local = compatible
+            local.selectedProvider = provider
+            let models = try await AssistantAPI.models(settings: local)
+            let request = try AssistantAPI.request(settings: local, question: "Analyse fixture", text: "synthetic only", history: history)
+            let advice = try await AssistantAPI.send(request, key: nil, settings: local)
+            try check(models == compatibleModels && advice == compatibleAdvice, "named local provider lists and chats via its selected endpoint")
+        }
         _ = try await AssistantAPI.send(ollamaBody, key: "fixture-ollama-secret", settings: ollama)
         _ = try await AssistantAPI.send(compatibleBody, key: "fixture-compatible-secret", settings: compatible)
         for (settings, body, prefix) in [(ollama, ollamaBody, "ollama"), (compatible, compatibleBody, "compatible")] {

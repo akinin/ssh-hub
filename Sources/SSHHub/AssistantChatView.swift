@@ -406,7 +406,7 @@ private struct AssistantChatSettingsSheet: View {
                 })) { ForEach(AssistantProvider.allCases) { Text($0.title).tag($0) } }
                 if draft.selectedProvider != .openAI {
                     TextField("Адрес API", text: $draft.endpointString)
-                    Text(draft.selectedProvider == .ollama ? "Ollama: локально http://127.0.0.1:11434 или сервер с доверенным HTTPS." : "Укажи базовый адрес совместимого API, включая /v1, если он нужен серверу.").font(.caption).foregroundStyle(.secondary)
+                    Text("Обычно \(draft.selectedProvider.title) доступен по адресу \(draft.selectedProvider.defaultEndpoint). Для сервера на другом устройстве укажи HTTPS.").font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {
                     TextField("Модель", text: $draft.model, prompt: Text(draft.selectedProvider == .openAI ? "Название модели API" : "Получи список или введи название"))

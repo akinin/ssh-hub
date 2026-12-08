@@ -22,9 +22,9 @@ import (
 	"syscall"
 	"time"
 
-	"golang.zx2c4.com/wireguard/conn"
-	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
+	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
+	"github.com/amnezia-vpn/amneziawg-go/v3/device"
+	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 )
 
 type configuration struct {
@@ -32,6 +32,7 @@ type configuration struct {
 	MTU            int
 	IPC            string
 	Peers          int
+	Amnezia        bool
 }
 
 func key(s string) (string, error) {
@@ -118,7 +119,12 @@ func parse(text string) (configuration, error) {
 				}
 				fmt.Fprintf(&ipc, "listen_port=%d\n", n)
 			default:
-				return c, errors.New("unsupported_field")
+				line, e := amneziaOption(field, value)
+				if e != nil {
+					return c, e
+				}
+				c.Amnezia = true
+				ipc.WriteString(line)
 			}
 		} else {
 			switch field {
@@ -153,11 +159,11 @@ func parse(text string) (configuration, error) {
 					fmt.Fprintf(&ipc, "allowed_ip=%s\n", p.Masked())
 				}
 			case "PersistentKeepalive":
-				n, e := strconv.Atoi(value)
-				if e != nil || n < 0 || n > 65535 {
+				if !boundedAWGRange(value, 65535) {
 					return c, errors.New("invalid_keepalive")
 				}
-				fmt.Fprintf(&ipc, "persistent_keepalive_interval=%d\n", n)
+				c.Amnezia = c.Amnezia || strings.Contains(value, "-")
+				fmt.Fprintf(&ipc, "persistent_keepalive_interval=%s\n", value)
 			default:
 				return c, errors.New("unsupported_field")
 			}
@@ -500,7 +506,12 @@ func run() error {
 		return e
 	}
 	if q.Op == "validate" {
-		reply(map[string]any{"ok": true, "addresses": c.Addresses, "peers": c.Peers, "dns": c.DNS})
+		if c.Amnezia {
+			if err := validateAmnezia(c); err != nil {
+				return err
+			}
+		}
+		reply(map[string]any{"ok": true, "addresses": c.Addresses, "peers": c.Peers, "dns": c.DNS, "amnezia": c.Amnezia})
 		return nil
 	}
 	if q.Op != "start" || len(q.Socket) > 100 || len(q.Socket) < 1 {

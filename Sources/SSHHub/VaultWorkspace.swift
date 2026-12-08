@@ -140,6 +140,7 @@ struct VaultCollection: Codable, Equatable {
     @Published var conflicts: [String] = []
     @Published var endpoint = VaultSyncEndpoint()
     @Published private(set) var cloudSession: VaultCloudSession?
+    @Published private var rejectedCloudToken: String?
     @Published private var savedSyncKey: SavedSyncKey?
     @Published private var syncKeyNeedsPassword = false
     @Published var syncPasswordPrompt: SyncPasswordPrompt?
@@ -164,8 +165,22 @@ struct VaultCollection: Codable, Equatable {
     }
     var syncPasswordRequired: Bool { syncKeyNeedsPassword || savedSyncKey?.matches(endpoint) != true }
     var activeCloudSession: VaultCloudSession? {
-        guard let session = cloudSession, session.expiresAt > Date().timeIntervalSince1970 else { return nil }
+        guard let session = cloudSession, session.token != rejectedCloudToken, session.expiresAt > Date().timeIntervalSince1970 else { return nil }
         return session
+    }
+    func updateCloudSession(_ session: VaultCloudSession, expiresAt: Double) throws {
+        guard unlocked, !AppAccess.shared.locked, let database, cloudSession == session, endpoint.enabled,
+              endpoint.address == session.server, endpoint.vault == session.vault,
+              expiresAt.isFinite, expiresAt > session.expiresAt else { return }
+        var renewed = session
+        renewed.expiresAt = expiresAt
+        try database.set("cloud/session", VaultCollection.encode(renewed))
+        cloudSession = renewed
+    }
+    func rejectCloudSession(_ session: VaultCloudSession) {
+        guard unlocked, !AppAccess.shared.locked, cloudSession == session,
+              endpoint.address == session.server, endpoint.vault == session.vault else { return }
+        rejectedCloudToken = session.token
     }
     init(config: URL, root: URL? = nil, file: URL? = nil, required: Bool = false, biometrics: VaultBiometricStorage? = nil) {
         self.config = config; self.required = required; self.biometricStorage = biometrics ?? (required ? VaultBiometricKeychain() : VaultNoBiometrics())
@@ -184,7 +199,7 @@ struct VaultCollection: Codable, Equatable {
     func lock() {
         onWillLock?(); biometricContext?.invalidate(); biometricContext = nil
         generation = UUID(); task?.cancel(); client?.cancel(); client = nil; busy = false; pending = nil; conflicts = []
-        database?.lock(); unlocked = false; customDatabaseName = nil; cloudSession = nil; savedSyncKey = nil; syncKeyNeedsPassword = false
+        database?.lock(); unlocked = false; customDatabaseName = nil; cloudSession = nil; rejectedCloudToken = nil; savedSyncKey = nil; syncKeyNeedsPassword = false
         syncPasswordPrompt = nil
         endpoint = VaultSyncEndpoint(); error = nil; status = nil; runtimeCache.clear()
         NotificationCenter.default.post(name: RecordTOTPStore.changed, object: nil)

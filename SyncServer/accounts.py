@@ -9,6 +9,9 @@ import sqlite3
 import time
 import uuid
 
+SESSION_LIFETIME = 30 * 86400
+NATIVE_SESSION_MAX_AGE = 90 * 86400
+SESSION_RENEWAL_WINDOW = 7 * 86400
 
 class AuthError(Exception):
     pass
@@ -149,10 +152,10 @@ class Accounts:
                                 (device_id, row[0], client_id, device, 'web' if kind == 'web' else 'app', self.text(platform, 40), self.text(version, 40), now, now, self.text(ip, 64)))
             else:
                 self.db.execute('UPDATE devices SET last_seen=?,ip=?,platform=?,version=? WHERE id=?', (now, self.text(ip, 64), self.text(platform, 40), self.text(version, 40), device_id))
-            self.db.execute('INSERT INTO sessions VALUES(?,?,?,?,?)', (self.digest(token), row[0], now+30*86400, now, device))
+            self.db.execute('INSERT INTO sessions VALUES(?,?,?,?,?)', (self.digest(token), row[0], now+SESSION_LIFETIME, now, device))
             self.db.execute('INSERT INTO session_details VALUES(?,?,?)', (self.digest(token), str(uuid.uuid4()), device_id))
             self._event(row[0], row[0], 'login', device_id)
-        return {'token': token, 'expiresAt': now+30*86400, 'username': name, 'role': row[3], 'vault': row[5], 'protocol': 1}
+        return {'token': token, 'expiresAt': now+SESSION_LIFETIME, 'username': name, 'role': row[3], 'vault': row[5], 'protocol': 1}
 
     def authenticate(self, token, ip=''):
         if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{40,100}', token):
@@ -164,6 +167,25 @@ class Accounts:
         with self.db:
             self.db.execute('UPDATE devices SET last_seen=?,ip=CASE WHEN ?<>\'\' THEN ? ELSE ip END WHERE id=(SELECT device_id FROM session_details WHERE digest=?) AND (last_seen<? OR ip=\'\')', (now, ip, ip, self.digest(token), now-60))
         return dict(zip(['id', 'username', 'role', 'vault'], row))
+
+    def renew_native_session(self, token, user_id):
+        now = int(time.time())
+        digest = self.digest(token)
+        with self.db:
+            self.db.execute('''UPDATE sessions
+                SET expires=MAX(expires, MIN(?, created+?))
+                WHERE digest=? AND user_id=? AND expires>? AND expires<=?
+                  AND EXISTS (SELECT 1 FROM session_details sd JOIN devices d ON d.id=sd.device_id
+                              WHERE sd.digest=sessions.digest AND d.kind='app')
+                  AND EXISTS (SELECT 1 FROM users u WHERE u.id=sessions.user_id AND u.enabled=1)''',
+                (now+SESSION_LIFETIME, NATIVE_SESSION_MAX_AGE, digest, user_id, now, now+SESSION_RENEWAL_WINDOW))
+            row = self.db.execute('''SELECT expires FROM sessions
+                WHERE digest=? AND user_id=? AND expires>?
+                  AND EXISTS (SELECT 1 FROM users u WHERE u.id=sessions.user_id AND u.enabled=1)''',
+                (digest, user_id, now)).fetchone()
+            if row is None:
+                raise AuthError('unauthorized')
+            return row[0]
 
     def logout(self, token):
         with self.db:

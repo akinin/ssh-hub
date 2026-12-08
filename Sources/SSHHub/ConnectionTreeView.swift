@@ -467,7 +467,7 @@ struct ConnectionTreeView: NSViewRepresentable {
             if let item = contextItem {
                 if let entry = item.node.entry {
                     if entry.recordKind?.isWeb == true { add("Открыть внутри", "website"); add("Открыть в браузере", "browser") }
-                    else if entry.canConnect { add("Подключиться", "connect") }
+                    else if entry.canConnect { add(entry.recordKind?.isStream == true ? "Открыть в IINA" : "Подключиться", "connect") }
                     if entry.canSSH { add("Открыть SFTP", "sftp"); add("Во внешнем терминале", "external"); add("Уведомления о входе…", "loginNotify") }
                     add("Панель управления", "dashboard")
                     menu.addItem(.separator()); add("Копировать логин", "copyUsername"); add("Копировать пароль", "copyPassword")

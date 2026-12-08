@@ -5,9 +5,16 @@ import CryptoKit
 import Darwin
 
 enum AssistantProvider: String, Codable, CaseIterable, Identifiable {
-    case openAI, ollama, compatible
+    case ollama, mtplx, omlx, openAI, compatible
     var id: String { rawValue }
-    var title: String { switch self { case .openAI: return "OpenAI"; case .ollama: return "Ollama"; case .compatible: return "OpenAI-совместимый API" } }
+    var title: String { switch self { case .openAI: return "OpenAI"; case .ollama: return "Ollama"; case .mtplx: return "MTPLX"; case .omlx: return "oMLX"; case .compatible: return "OpenAI-совместимый API" } }
+    var defaultEndpoint: String {
+        switch self {
+        case .openAI: return "https://api.openai.com"
+        case .ollama: return "http://127.0.0.1:11434"
+        case .mtplx, .omlx, .compatible: return "http://127.0.0.1:8000/v1"
+        }
+    }
 }
 
 struct AssistantModelProfile: Codable, Equatable, Identifiable {
@@ -47,13 +54,7 @@ struct AssistantSettings: Codable, Equatable {
         set { provider = newValue }
     }
     var endpointString: String {
-        get {
-            switch selectedProvider {
-            case .openAI: return "https://api.openai.com"
-            case .ollama: return endpoint ?? "http://127.0.0.1:11434"
-            case .compatible: return endpoint ?? "http://127.0.0.1:8000/v1"
-            }
-        }
+        get { selectedProvider == .openAI ? selectedProvider.defaultEndpoint : endpoint ?? selectedProvider.defaultEndpoint }
         set { endpoint = newValue }
     }
     var needsKey: Bool { selectedProvider == .openAI }
@@ -139,10 +140,11 @@ struct AssistantEndpoint {
               var components = URLComponents(string: value), let host = components.host, !host.isEmpty,
               components.user == nil, components.password == nil, components.query == nil, components.fragment == nil,
               components.port.map({ (1...65535).contains($0) }) ?? true,
-              let scheme = components.scheme?.lowercased(), scheme == "https" || scheme == "http" && Self.isLiteralLoopback(host)
+              let scheme = components.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" && (host.lowercased() == "localhost" || Self.isLiteralLoopback(host))
         else { throw ConfigError.message("Укажи HTTPS-адрес сервера без учётных данных, параметров и фрагмента. HTTP разрешён только для числового loopback-адреса, например http://127.0.0.1:11434.") }
         if settings.selectedProvider == .ollama {
-            guard components.path.isEmpty || components.path == "/" else { throw ConfigError.message("Для Ollama укажи адрес сервера без пути /api: например http://127.0.0.1:11434.") }
+            guard ["", "/", "/api", "/api/"].contains(components.percentEncodedPath) else { throw ConfigError.message("Для Ollama укажи базовый адрес, например http://127.0.0.1:11434.") }
             components.path = ""
         } else {
             guard !components.percentEncodedPath.contains("%"), components.path.utf8.count <= 256 else { throw ConfigError.message("Проверь базовый путь совместимого API, например /v1.") }
@@ -150,7 +152,9 @@ struct AssistantEndpoint {
             guard parts.count <= 8, parts.allSatisfy({ $0 != "." && $0 != ".." && $0.utf8.count <= 80 && $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ".") } }) else { throw ConfigError.message("Проверь базовый путь совместимого API, например /v1.") }
             components.path = parts.isEmpty ? "/v1" : "/" + parts.joined(separator: "/")
         }
-        components.scheme = scheme; components.host = host.lowercased()
+        components.scheme = scheme
+        // Avoid name resolution and preserve the HTTPS hostname for certificate checks.
+        components.host = scheme == "http" && host.lowercased() == "localhost" ? "127.0.0.1" : host.lowercased()
         if scheme == "https", components.port == 443 { components.port = nil }
         if scheme == "http", components.port == 80 { components.port = nil }
         guard let url = components.url else { throw AssistantHTTPError.transport }; base = url
@@ -227,7 +231,7 @@ enum AssistantAPI {
         case .ollama:
             object = ["model": settings.model, "stream": false, "options": ["num_predict": 4096],
                       "messages": [["role": "system", "content": instructions]] + messages.map { ["role": $0.role, "content": $0.content] }]
-        case .compatible:
+        case .compatible, .mtplx, .omlx:
             object = ["model": settings.model, "stream": false, "max_tokens": 4096,
                       "messages": [["role": "system", "content": instructions]] + messages.map { ["role": $0.role, "content": $0.content] }]
         }
@@ -247,7 +251,7 @@ enum AssistantAPI {
     static func send(_ body: Data, key: String?, settings: AssistantSettings) async throws -> String {
         let endpoint = try AssistantEndpoint(settings: settings)
         let path: [String]
-        switch settings.selectedProvider { case .openAI: path = ["v1", "responses"]; case .ollama: path = ["api", "chat"]; case .compatible: path = ["chat", "completions"] }
+        switch settings.selectedProvider { case .openAI: path = ["v1", "responses"]; case .ollama: path = ["api", "chat"]; case .compatible, .mtplx, .omlx: path = ["chat", "completions"] }
         let url = endpoint.url(path)
         return try await send(body, key: key, settings: settings, endpoint: url, timeout: 120)
     }
@@ -263,7 +267,7 @@ enum AssistantAPI {
         let transport = AssistantHTTP()
         let data = try await transport.perform(request, timeout: timeout)
         let result: String
-        switch settings.selectedProvider { case .openAI: result = try parse(data); case .ollama: result = try parseOllama(data); case .compatible: result = try parseCompatible(data) }
+        switch settings.selectedProvider { case .openAI: result = try parse(data); case .ollama: result = try parseOllama(data); case .compatible, .mtplx, .omlx: result = try parseCompatible(data) }
         // A response must not make an echoed HTTP credential available for copying.
         return key.flatMap { $0.isEmpty ? nil : $0 }.map { result.replacingOccurrences(of: $0, with: "[КЛЮЧ API СКРЫТ]") } ?? result
     }
@@ -337,7 +341,7 @@ enum AssistantAPI {
     #endif
 }
 enum AssistantHTTPError: Error, LocalizedError, Equatable {
-    case limit, redirect, certificate, transport, timeout
+    case limit, redirect, certificate, transport, timeout, localUnavailable
     case http(Int)
     var errorDescription: String? {
         switch self {
@@ -345,6 +349,7 @@ enum AssistantHTTPError: Error, LocalizedError, Equatable {
         case .redirect: return "API ИИ перенаправляет запрос. Текст и ключ не переданы новому адресу."
         case .certificate: return "Сертификат API ИИ не прошёл проверку macOS. Проверь сеть и доверие сертификатам."
         case .transport: return "Не удалось связаться с API ИИ. Проверь подключение к интернету."
+        case .localUnavailable: return "Локальный API ИИ недоступен. Запусти Ollama или API-сервер выбранной модели и проверь адрес и порт."
         case .timeout: return "API ИИ не ответил за отведённое время."
         case .http(401): return "Ключ API отклонён."
         case .http(403): return "API ИИ отклонил доступ проекта или региона."
@@ -414,6 +419,7 @@ private final class AssistantHTTP: NSObject, URLSessionDataDelegate, @unchecked 
             if error.domain == NSURLErrorDomain, [NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateHasUnknownRoot, NSURLErrorServerCertificateNotYetValid, NSURLErrorSecureConnectionFailed].contains(error.code) { mapped = AssistantHTTPError.certificate }
             else if error.code == NSURLErrorTimedOut { mapped = AssistantHTTPError.timeout }
             else if error.code == NSURLErrorCancelled { mapped = CancellationError() }
+            else if task.originalRequest?.url?.host.map(AssistantEndpoint.isLiteralLoopback) == true { mapped = AssistantHTTPError.localUnavailable }
             else { mapped = AssistantHTTPError.transport }
             finish(.failure(mapped))
         } else { lock.lock(); let data = self.data; lock.unlock(); finish(.success(data)) }

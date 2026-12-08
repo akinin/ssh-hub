@@ -30,6 +30,7 @@ import Foundation
     }
 
     static func main() throws {
+        try streamConnections()
         try folderRenaming()
         try tabReturnNavigation()
         try profileFolders()
@@ -166,6 +167,20 @@ import Foundation
         try require(!FileManager.default.fileExists(atPath: server.path), "login channel cleaned up")
         _ = change
         print("Workspace tests passed: split panes, moves, focus, reconnect, collapse, closing; auth transitions, OpenSSH config, nested tree, export, destination binding, secure askpass channel")
+    }
+
+    static func streamConnections() throws {
+        let address = "rtsps://camera.example.test/live?channel=1&quality=main"
+        let config = URL(fileURLWithPath: "/tmp/owned-workspace-test-ssh-config")
+        let quick = try QuickConnectionTarget(address, kind: .rtsps)
+        let entry = try quick.entry(kind: .rtsps, user: "", config: config)
+        let record = try QuickConnectionTarget.record(from: entry)
+        let decoded = try JSONDecoder().decode(LocalConnectionRecord.self, from: JSONEncoder().encode(record))
+        try require(decoded == record && entry.canConnect && !entry.isConsole, "stream survives a save round-trip and opens as a session")
+        try require(entry.availabilityEndpoint?.port == 322 && RecordKind.rtsp.defaultPort == "554", "RTSP and RTSPS default ports")
+        try require(RecordKind.rtsps.streamPlayerArguments(address) == ["--mpv-tls-verify=yes", "--mpv-rtsp-transport=tcp", address], "RTSPS is sent to the player with TLS verification")
+        try require(RecordKind.rtsp.streamURL(address) == nil && RecordKind.rtsps.streamURL("rtsps://name:password@camera.example.test/live") == nil, "scheme and credential validation")
+        try require(RecordKind.rtsp.streamURL("rtsp://[2001:db8::1]:8554/cam")?.port == 8554, "custom port and IPv6")
     }
 
     static func profileFolders() throws {

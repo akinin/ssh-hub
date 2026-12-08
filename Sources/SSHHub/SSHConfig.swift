@@ -246,7 +246,7 @@ struct SSHAlias: Identifiable {
         if canSSH { return sshAlias.map { "\($0) (\(host))" } ?? host }
         switch recordKind {
         case .serial: return (serial ?? SerialSettings()).summary
-        case .web, .website, .webdav: return website ?? ""
+        case .web, .website, .webdav, .rtsp, .rtsps: return website ?? ""
         case .localShell: return "Этот Mac · " + (transport?.shell ?? "/bin/zsh")
         case .docker: return transport?.container ?? ""
         case .kubernetes: return (transport?.namespace ?? "default") + "/" + (transport?.container ?? "")
@@ -273,10 +273,10 @@ struct SSHAlias: Identifiable {
 }
 
 enum RecordKind: String, Codable, CaseIterable, Identifiable {
-    case ssh, website, information, serial, rdp, vnc, web, telnet, ftp, ftps, webdav, mosh, adb, docker, kubernetes, localShell
+    case ssh, website, information, serial, rdp, vnc, web, rtsp, rtsps, telnet, ftp, ftps, webdav, mosh, adb, docker, kubernetes, localShell
     var id: String { rawValue }
-    var title: String { switch self { case .ssh: return "SSH"; case .website: return "Веб-ссылка"; case .information: return "Информационная запись"; case .serial: return "Serial port"; case .rdp: return "RDP"; case .vnc: return "VNC"; case .web: return "Встроенный веб"; case .telnet: return "Telnet"; case .ftp: return "FTP"; case .ftps: return "FTPS"; case .webdav: return "WebDAV"; case .mosh: return "Mosh"; case .adb: return "ADB"; case .docker: return "Docker"; case .kubernetes: return "Kubernetes"; case .localShell: return "Локальная консоль" } }
-    var icon: String { switch self { case .ssh, .mosh, .telnet, .localShell: return "terminal"; case .website, .web: return "globe"; case .information: return "doc.text"; case .serial: return "cable.connector"; case .rdp, .vnc: return "desktopcomputer"; case .ftp, .ftps, .webdav: return "folder.badge.gearshape"; case .adb: return "iphone"; case .docker, .kubernetes: return "shippingbox" } }
+    var title: String { switch self { case .ssh: return "SSH"; case .website: return "Веб-ссылка"; case .information: return "Информационная запись"; case .serial: return "Serial port"; case .rdp: return "RDP"; case .vnc: return "VNC"; case .web: return "Встроенный веб"; case .rtsp: return "RTSP"; case .rtsps: return "RTSPS"; case .telnet: return "Telnet"; case .ftp: return "FTP"; case .ftps: return "FTPS"; case .webdav: return "WebDAV"; case .mosh: return "Mosh"; case .adb: return "ADB"; case .docker: return "Docker"; case .kubernetes: return "Kubernetes"; case .localShell: return "Локальная консоль" } }
+    var icon: String { switch self { case .ssh, .mosh, .telnet, .localShell: return "terminal"; case .website, .web: return "globe"; case .rtsp, .rtsps: return "video"; case .information: return "doc.text"; case .serial: return "cable.connector"; case .rdp, .vnc: return "desktopcomputer"; case .ftp, .ftps, .webdav: return "folder.badge.gearshape"; case .adb: return "iphone"; case .docker, .kubernetes: return "shippingbox" } }
     var badge: String { switch self {
         case .website, .web: return "WEB"
         case .information: return "INFO"
@@ -286,12 +286,29 @@ enum RecordKind: String, Codable, CaseIterable, Identifiable {
         default: return rawValue.uppercased()
     } }
     var isWeb: Bool { self == .website || self == .web }
+    var isStream: Bool { self == .rtsp || self == .rtsps }
     var isFiles: Bool { [.ftp, .ftps, .webdav].contains(self) }
     var isDesktop: Bool { self == .rdp || self == .vnc }
     var isConsole: Bool { [.ssh, .serial, .telnet, .mosh, .adb, .docker, .kubernetes, .localShell].contains(self) }
-    var isSession: Bool { isConsole || isDesktop || isFiles || isWeb }
+    var isSession: Bool { isConsole || isDesktop || isFiles || isWeb || isStream }
     var hasPassword: Bool { isDesktop || isFiles }
-    var defaultPort: String { switch self { case .rdp: return "3389"; case .vnc: return "5900"; case .telnet: return "23"; case .ftp, .ftps: return "21"; case .webdav: return "443"; case .adb: return "5555"; default: return "22" } }
+    var defaultPort: String { switch self { case .rdp: return "3389"; case .vnc: return "5900"; case .rtsp: return "554"; case .rtsps: return "322"; case .telnet: return "23"; case .ftp, .ftps: return "21"; case .webdav: return "443"; case .adb: return "5555"; default: return "22" } }
+
+    func streamURL(_ text: String) -> URL? {
+        guard isStream, !text.isEmpty, text.utf8.count <= 2048,
+              !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !text.contains(where: \.isWhitespace), let parts = URLComponents(string: text),
+              parts.scheme?.lowercased() == rawValue, parts.host?.isEmpty == false,
+              parts.user == nil, parts.password == nil, parts.fragment == nil,
+              parts.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        return parts.url
+    }
+
+    func streamPlayerArguments(_ text: String) -> [String]? {
+        guard let stream = streamURL(text) else { return nil }
+        let transport = self == .rtsps ? ["--mpv-tls-verify=yes", "--mpv-rtsp-transport=tcp"] : []
+        return transport + [stream.absoluteString]
+    }
 }
 
 struct WebLoginSelectors: Codable, Equatable {
@@ -379,6 +396,11 @@ extension SSHAlias {
     }
     var availabilityEndpoint: (host: String, port: UInt16)? {
         guard transport?.wireGuardID == nil else { return nil }
+        if let kind = recordKind, kind.isStream {
+            guard let url = website.flatMap(kind.streamURL), let host = url.host,
+                  let port = UInt16(url.port.map(String.init) ?? kind.defaultPort) else { return nil }
+            return (host, port)
+        }
         if recordKind?.isWeb == true || recordKind == .webdav {
             guard let text = website, let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), let host = url.host, !host.isEmpty,
                   url.user == nil, url.password == nil, !text.contains(where: { $0.isWhitespace || $0 == "\0" }),

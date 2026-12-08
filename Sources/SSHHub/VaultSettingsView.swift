@@ -107,7 +107,7 @@ struct ToolbarCloudAccount: View {
             case .checking: return "Проверка связи"
             case .connected: return "Есть связь с сервером"
             case .unavailable: return "Нет связи с сервером"
-            case .expired: return "Войди снова"
+            case .expired: return "Сеанс завершён · войди снова"
             }
         }
     }
@@ -126,7 +126,8 @@ struct ToolbarCloudAccount: View {
                 .font(.system(size: 17))
                 .overlay(alignment: .bottomTrailing) {
                     let connected = session != nil && connection == .connected
-                    let unavailable = session != nil && (connection == .unavailable || connection == .expired)
+                    let unavailable = (session != nil && connection == .unavailable)
+                        || (model.endpoint.enabled && model.cloudSession != nil && model.activeCloudSession == nil)
                     Image(systemName: connected ? "checkmark.circle.fill" : unavailable ? "exclamationmark.circle.fill" : "circle.fill")
                         .font(.system(size: 9))
                         .foregroundStyle(connected ? Color.green : unavailable ? Color.orange : Color.secondary)
@@ -147,12 +148,17 @@ struct ToolbarCloudAccount: View {
                   let client = try? VaultSyncClient(endpoint: endpoint, token: session.token, timeout: 6) else { return }
             while !Task.isCancelled, model.unlocked, self.session == session {
                 let result: Connection
-                do { try await client.checkConnection(); result = .connected }
+                do {
+                    if let expiresAt = try await client.checkConnection(), !Task.isCancelled {
+                        try model.updateCloudSession(session, expiresAt: expiresAt)
+                    }
+                    result = .connected
+                }
                 catch is VaultCloudAuthenticationRequired { result = .expired }
                 catch { result = .unavailable }
                 guard !Task.isCancelled, model.unlocked, self.session == session else { return }
                 connection = result
-                if result == .expired { return }
+                if result == .expired { model.rejectCloudSession(session); return }
                 do { try await Task.sleep(for: .seconds(20)) } catch { return }
             }
         }

@@ -19,7 +19,8 @@ extension AliasStore {
                 guard alert.runModal() == .alertFirstButtonReturn else { return }; user = field.stringValue
             }
             let entry = try target.entry(kind: kind, user: user, config: config.url)
-            if kind.isConsole { ConsoleStore.shared.connect(entry, title: target.host, config: config.url) }
+            if kind.isStream { connect(entry) }
+            else if kind.isConsole { ConsoleStore.shared.connect(entry, title: target.host, config: config.url) }
             else { openPage(entry, section: .connection) }
         } catch { self.error = error.localizedDescription }
     }
