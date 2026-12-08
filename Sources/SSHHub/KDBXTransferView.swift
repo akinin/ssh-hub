@@ -88,7 +88,7 @@ struct KDBXTransferView: View {
                     let prepared = includePassword ? try SSHPasswordStore.preparedEntry(for: source, config: config) : source
                     var value = KDBXEntryDraft(groupID: group.id)
                     value.title = title; value.username = prepared.user
-                    if includePassword { value.password = try SSHPasswordStore.password(for: prepared, config: config) ?? "" }
+                    if includePassword { value.password = try await SSHPasswordStore.resolvedPassword(for: prepared, config: config) ?? "" }
                     value.url = source.website ?? ""
                     if value.url.isEmpty, !source.host.isEmpty {
                         let host = source.host.contains(":") ? "[" + source.host + "]" : source.host

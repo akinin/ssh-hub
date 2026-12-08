@@ -277,7 +277,7 @@ enum LoginNotificationFailure {
                 try snapshot.validate()
                 let allowed = entry.authentication.usesPassword ? await SSHLoginPolicy.permitsSavedPassword(for: entry, config: config) : false
                 try Task.checkCancellation()
-                let password = allowed ? try SSHPasswordStore.password(for: entry, config: entry.credentialConfig(fallback: config)) : nil
+                let password = allowed ? try await SSHPasswordStore.resolvedPassword(for: entry, config: entry.credentialConfig(fallback: config)) : nil
                 let login = try SSHLoginServer(password: password, destination: "Уведомления о входе · " + destination); self.login = login
                 guard let helper = Bundle.main.url(forAuxiliaryExecutable: "SSHLoginAskpass") else { throw ConfigError.message("Не найден помощник входа SSH.") }
                 let root = FileManager.default.temporaryDirectory.appendingPathComponent("login-notify-" + UUID().uuidString); directory = root

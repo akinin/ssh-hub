@@ -108,7 +108,7 @@ struct FailedSFTPTransfer: Identifiable {
                 let permitted = await SSHLoginPolicy.permitsSavedPassword(for: entry, config: self.config)
                 guard !Task.isCancelled, self.generation == token else { return }
                 do {
-                    let password = permitted ? try SSHPasswordStore.password(for: entry, config: entry.credentialConfig(fallback: self.config)) : nil
+                    let password = permitted ? try await SSHPasswordStore.resolvedPassword(for: entry, config: entry.credentialConfig(fallback: self.config)) : nil
                     let server = try SSHLoginServer(password: password, destination: "\(entry.user)@\(entry.host)")
                     guard let helper = Bundle.main.url(forAuxiliaryExecutable: "SSHLoginAskpass") else { server.stop(); throw ConfigError.message("Не найден помощник ввода пароля.") }
                     self.login = server; self.busy = false

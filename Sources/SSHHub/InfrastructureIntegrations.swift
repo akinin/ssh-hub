@@ -914,7 +914,7 @@ struct InfrastructureUniFiSite: Identifiable, Equatable { let id: String; let na
         let entry = try SSHPasswordStore.preparedConnection(for: originalEntry, config: configURL)
         let autofill = entry.authentication.usesPassword ? await SSHLoginPolicy.permitsSavedPassword(for: entry, config: configURL) : false
         try Task.checkCancellation()
-        let password = autofill ? try SSHPasswordStore.password(for: entry, config: entry.credentialConfig(fallback: configURL)) : nil
+        let password = autofill ? try await SSHPasswordStore.resolvedPassword(for: entry, config: entry.credentialConfig(fallback: configURL)) : nil
         let login = try SSHLoginServer(password: password, destination: "Интеграция Docker · " + entry.name); self.login = login
         guard let helper = Bundle.main.url(forAuxiliaryExecutable: "SSHLoginAskpass") else { throw ConfigError.message("Не найден помощник входа SSH.") }
         let environment = ["SSH_ASKPASS_REQUIRE": "force", "SSH_ASKPASS": helper.path, "SSH_HUB_LOGIN_SOCKET": login.path]

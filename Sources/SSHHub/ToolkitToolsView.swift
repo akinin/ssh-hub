@@ -24,7 +24,7 @@ import AppKit
     private func loginEnvironment(_ entry: SSHAlias, config: URL) async throws -> [String:String] {
         let permitted = entry.authentication.usesPassword ? await SSHLoginPolicy.permitsSavedPassword(for: entry, config: config) : false
         try Task.checkCancellation()
-        let password = permitted ? try SSHPasswordStore.password(for: entry, config: entry.credentialConfig(fallback: config)) : nil
+        let password = permitted ? try await SSHPasswordStore.resolvedPassword(for: entry, config: entry.credentialConfig(fallback: config)) : nil
         let server = try SSHLoginServer(password: password, destination: "Инструменты · \(entry.user)@\(entry.host)")
         guard let helper = Bundle.main.url(forAuxiliaryExecutable: "SSHLoginAskpass") else { server.stop(); throw ConfigError.message("Не найден помощник входа SSH.") }
         login = server

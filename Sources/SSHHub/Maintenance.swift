@@ -225,7 +225,7 @@ typealias MaintenanceStepRunner = (String, SSHAlias, URL, [String: String], Time
                         if let helper = Bundle.main.url(forAuxiliaryExecutable: "SSHLoginAskpass") {
                             let permitted = entry.authentication.usesPassword ? await SSHLoginPolicy.permitsSavedPassword(for: entry, config: config) : false
                             try Task.checkCancellation()
-                            let password = permitted ? try SSHPasswordStore.password(for: entry, config: entry.credentialConfig(fallback: config)) : nil
+                            let password = permitted ? try await SSHPasswordStore.resolvedPassword(for: entry, config: entry.credentialConfig(fallback: config)) : nil
                             let login = try SSHLoginServer(password: password, destination: "Сценарий · \(entry.user)@\(entry.host)"); self.login = login
                             environment = ["SSH_ASKPASS": helper.path, "SSH_ASKPASS_REQUIRE": "force", "SSH_HUB_LOGIN_SOCKET": login.path]
                         }

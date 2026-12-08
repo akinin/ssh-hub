@@ -317,7 +317,7 @@ import Combine
                 if entry.canSSH {
                     let mayUseSavedPassword = entry.authentication.usesPassword ? await SSHLoginPolicy.permitsSavedPassword(for: entry, config: config) : false
                     guard !Task.isCancelled, generation == token else { return }
-                    let password = mayUseSavedPassword ? try SSHPasswordStore.password(for: entry, config: entry.credentialConfig(fallback: config)) : nil
+                    let password = mayUseSavedPassword ? try await SSHPasswordStore.resolvedPassword(for: entry, config: entry.credentialConfig(fallback: config)) : nil
                     let server = try SSHLoginServer(password: password, destination: "Логи · \(entry.user)@\(entry.host)"); login = server
                     guard let helper = Bundle.main.url(forAuxiliaryExecutable: "SSHLoginAskpass") else { throw RemoteLogError.invalid("Не найден помощник входа SSH.") }
                     environment = ["SSH_ASKPASS_REQUIRE": "force", "SSH_ASKPASS": helper.path, "SSH_HUB_LOGIN_SOCKET": server.path]

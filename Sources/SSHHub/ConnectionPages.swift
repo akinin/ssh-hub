@@ -6,8 +6,9 @@ import Security
 import Network
 
 @MainActor enum ConnectionPassword {
-    static func read(_ entry: SSHAlias, config: URL) throws -> String {
-        if !entry.isQuickConnection, let saved = try SSHPasswordStore.password(for: entry, config: entry.credentialConfig(fallback: config)) { return saved }
+    static func read(_ entry: SSHAlias, config: URL) async throws -> String {
+        if !entry.isQuickConnection, let saved = try await SSHPasswordStore.resolvedPassword(for: entry, config: entry.credentialConfig(fallback: config)) { return saved }
+        try Task.checkCancellation()
         let alert = NSAlert(); alert.messageText = "Вход · " + (entry.recordKind?.title ?? "") + " · " + entry.name
         let location: String
         if entry.recordKind?.isStream == true, let target = entry.availabilityEndpoint {

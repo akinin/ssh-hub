@@ -105,6 +105,7 @@ struct VaultCollection: Codable, Equatable {
             } else if name.hasPrefix("shared/"), UUID(uuidString: String(name.dropFirst(7))) != nil {
                 let value = try JSONDecoder().decode(VaultSharedPayload.self, from: data)
                 guard name == "shared/" + value.profile.uuidString, value.document.validation == nil, value.passwords.count <= 10000,
+                      value.document.recordAHSPass?.isEmpty != false, value.document.services == nil,
                       value.passwords.values.allSatisfy(BackupCredentialSecret.validPassword), Set(value.passwords.keys).isSubset(of: Set(value.document.presets.filter { $0.kdbx == nil }.map { $0.id.uuidString })) else { throw VaultError.message("Некорректные общие учётные данные снимка.") }
             } else { throw VaultError.message("Неизвестный объект снимка синхронизации.") }
         }
@@ -577,10 +578,11 @@ struct VaultCollection: Codable, Equatable {
             var document = try repository.load(), secrets: [String: String] = [:]
             let keys = Dictionary(uniqueKeysWithValues: entries.map { (SharedCredentialRepository.recordKey($0), ids[$0.favoriteID]!.uuidString) })
             let external = Set(document.presets.filter { $0.kdbx != nil }.map(\.id))
-            let blockedKeys = Set((document.recordKeePass ?? [:]).keys).union(document.bindings.filter { external.contains($0.value) || $0.value == VaultSharedPayload.localCredentialRequired }.keys)
+            let blockedKeys = document.externalKeys.union(document.bindings.filter { external.contains($0.value) || $0.value == VaultSharedPayload.localCredentialRequired }.keys)
             let blocked = blockedKeys.compactMap { keys[$0] }.sorted()
             document.bindings = Dictionary(uniqueKeysWithValues: document.bindings.filter { !blockedKeys.contains($0.key) }.compactMap { key, value in keys[key].map { ($0, value) } })
-            document.recordKeePass = nil; document.kdbxDatabases = nil; document.presets.removeAll { $0.kdbx != nil }
+            document.recordKeePass = nil; document.recordAHSPass = nil; document.services = nil
+            document.kdbxDatabases = nil; document.presets.removeAll { $0.kdbx != nil }
             for index in document.presets.indices where !document.presets[index].identityFile.isEmpty && VaultSSHKeys.identifier(document.presets[index].identityFile) == nil { document.presets[index].identityFile = "/__ssh_hub_select_local_key__" }
             for preset in document.presets { if let secret = try SharedCredentialKeychain().read(scope: repository.scope, id: preset.id, context: nil) { secrets[preset.id.uuidString] = secret } }
             result.values["shared/" + profile.id.uuidString] = try VaultCollection.encode(VaultSharedPayload(profile: profile.id, document: document, passwords: secrets, blockedBindings: blocked.isEmpty ? nil : blocked))
@@ -747,9 +749,11 @@ struct VaultCollection: Codable, Equatable {
                 document.kdbxDatabases = old.kdbxDatabases
                 let blocked = Set((payload.blockedBindings ?? []).compactMap { UUID(uuidString: $0).flatMap { byID[$0] }.map { SharedCredentialRepository.recordKey($0) } })
                 document.recordKeePass = old.recordKeePass?.filter { blocked.contains($0.key) }
+                document.recordAHSPass = old.recordAHSPass?.filter { blocked.contains($0.key) }
+                document.services = old.services
                 document.presets += old.presets.filter { $0.kdbx != nil }
                 for key in blocked {
-                    if document.recordKeePass?[key] != nil { continue }
+                    if document.recordKeePass?[key] != nil || document.recordAHSPass?[key] != nil { continue }
                     if let id = old.bindings[key], old.presets.contains(where: { $0.id == id && $0.kdbx != nil }) { document.bindings[key] = id }
                     else { document.bindings[key] = VaultSharedPayload.localCredentialRequired }
                 }

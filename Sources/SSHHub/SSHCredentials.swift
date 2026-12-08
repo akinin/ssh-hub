@@ -16,12 +16,13 @@ enum SSHPasswordStore {
     private static let providerLock = NSLock()
     private static var sharedHasPassword: ((SSHAlias, URL) -> Bool)?
     private static var sharedPassword: ((SSHAlias, URL) -> SSHSharedPasswordResolution)?
+    private static var sharedExternalPassword: ((SSHAlias, URL) async throws -> SSHSharedPasswordResolution)?
     private static var networkPrepare: ((SSHAlias, URL, Bool) throws -> SSHAlias)?
     static func installNetworkRouting(_ prepare: ((SSHAlias, URL, Bool) throws -> SSHAlias)?) { providerLock.lock(); networkPrepare = prepare; providerLock.unlock() }
     private static var sharedPreparedEntry: ((SSHAlias, URL) throws -> SSHAlias)?
-    static func installSharedCredentials(hasPassword: ((SSHAlias, URL) -> Bool)?, password: ((SSHAlias, URL) -> SSHSharedPasswordResolution)?, preparedEntry: ((SSHAlias, URL) throws -> SSHAlias)?) {
+    static func installSharedCredentials(hasPassword: ((SSHAlias, URL) -> Bool)?, password: ((SSHAlias, URL) -> SSHSharedPasswordResolution)?, preparedEntry: ((SSHAlias, URL) throws -> SSHAlias)?, externalPassword: ((SSHAlias, URL) async throws -> SSHSharedPasswordResolution)? = nil) {
         providerLock.lock(); defer { providerLock.unlock() }
-        sharedHasPassword = hasPassword; sharedPassword = password; sharedPreparedEntry = preparedEntry
+        sharedHasPassword = hasPassword; sharedPassword = password; sharedPreparedEntry = preparedEntry; sharedExternalPassword = externalPassword
     }
     static func preparedEntry(for entry: SSHAlias, config: URL) throws -> SSHAlias { try prepare(entry, config: config, connect: false) }
     static func preparedConnection(for entry: SSHAlias, config: URL) throws -> SSHAlias { try prepare(entry, config: config, connect: true) }
@@ -83,6 +84,17 @@ enum SSHPasswordStore {
               let text = String(data: data, encoding: .utf8), text.hasPrefix("ssh-hub-password-date:"),
               let seconds = Double(text.dropFirst("ssh-hub-password-date:".count)), seconds.isFinite else { return nil }
         return Date(timeIntervalSince1970: seconds)
+    }
+    static func resolvedPassword(for entry: SSHAlias, config: URL) async throws -> String? {
+        let provider = providerLock.withLock { sharedExternalPassword }
+        if let provider {
+            switch try await provider(entry, config) {
+            case .unbound: break
+            case .value(let password): return password
+            case .blocked(let error): throw ConfigError.message(error)
+            }
+        }
+        return try password(for: entry, config: config)
     }
     static func password(for entry: SSHAlias, config: URL) throws -> String? {
         providerLock.lock(); let provider = sharedPassword; providerLock.unlock()

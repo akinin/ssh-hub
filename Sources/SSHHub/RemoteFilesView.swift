@@ -14,18 +14,34 @@ import AppKit
     @Published var error: String?
     private var client: RemoteFilesClient?
     private var work: Task<Void, Never>?
+    private var connecting: Task<Void, Never>?
+    private var connectionID = UUID()
     private var retry: (() -> Void)?
     init(entry: SSHAlias, config: URL) { self.entry = entry; self.config = config; path = entry.recordKind == .webdav ? "/" : entry.transport?.path ?? "/"; refreshLocal() }
     func connect() {
-        guard !busy else { return }
-        do {
-            let entry = try SSHPasswordStore.preparedConnection(for: self.entry, config: config)
-            let password = try ConnectionPassword.read(entry, config: config)
-            client = RemoteFilesClient(entry: entry, password: password); connected = true; refresh()
-        } catch is CancellationError { status = "Подключение отменено" }
-        catch { self.error = error.localizedDescription }
+        guard !busy, connecting == nil else { return }
+        busy = true; error = nil; status = "Подключение…"
+        let attempt = UUID(); connectionID = attempt
+        connecting = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let entry = try SSHPasswordStore.preparedConnection(for: self.entry, config: config)
+                let password = try await ConnectionPassword.read(entry, config: config)
+                try Task.checkCancellation()
+                connecting = nil; busy = false
+                client = RemoteFilesClient(entry: entry, password: password); connected = true; refresh()
+            } catch {
+                guard connectionID == attempt else { return }
+                connecting = nil; busy = false
+                if error is CancellationError { status = "Подключение отменено" }
+                else { self.error = error.localizedDescription; status = "Подключение не выполнено" }
+            }
+        }
     }
-    func stop() { work?.cancel(); connected = false; client = nil; status = "Отключено"; retry = nil }
+    func stop() {
+        connectionID = UUID(); cancel(); connecting = nil
+        connected = false; client = nil; status = "Отключено"; retry = nil; busy = false
+    }
     func refreshLocal() { do { localEntries = try LocalFileEntry.list(localPath) } catch { self.error = error.localizedDescription } }
     func refresh() { guard let client else { return }; perform("Чтение папки…") { self.entries = try await client.list(self.path) } }
     func navigate(_ value: String) { guard !busy else { return }; path = value; entries = []; refresh() }
@@ -67,7 +83,7 @@ import AppKit
     func rename(_ item: RemoteFile, to name: String) { guard let client, RemoteFileCodec.validName(name) else { return }; perform("Переименование…") { guard !self.entries.contains(where: { $0.name == name }) else { throw ConfigError.message("Имя уже существует.") }; try await client.rename(self.child(item.name), to: self.child(name)); self.entries = try await client.list(self.path) } }
     func remove(_ items: [RemoteFile]) { guard let client else { return }; perform("Удаление…") { for item in items { try await client.remove(self.child(item.name), directory: item.directory) }; self.entries = try await client.list(self.path) } }
     func repeatFailed() { guard !busy else { return }; retry?() }
-    func cancel() { work?.cancel() }
+    func cancel() { connecting?.cancel(); work?.cancel() }
     private func child(_ name: String, in directory: String? = nil) -> String { let parent = directory ?? path; return (parent.hasSuffix("/") ? parent : parent + "/") + name }
     private func perform(_ title: String, operation: @escaping () async throws -> Void) {
         guard work == nil else { return }; busy = true; error = nil; status = title

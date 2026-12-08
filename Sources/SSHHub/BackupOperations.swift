@@ -45,6 +45,7 @@ struct BackupOperations: Codable {
             var credentials = try SharedCredentialRepository(config: config, profileID: profile, root: base.appendingPathComponent("SharedCredentials")).load()
             credentials.kdbxDatabases = credentials.kdbxDatabases?.map { var link = $0; link.bookmark = nil; return link }
             credentials.recordKeePass = credentials.recordKeePass.map { values in Dictionary(uniqueKeysWithValues: values.compactMap { key, reference in backupKey(key, exportIDs: exportIDs).map { ($0, reference) } }) }
+            credentials.recordAHSPass = credentials.recordAHSPass.map { values in Dictionary(uniqueKeysWithValues: values.compactMap { key, reference in backupKey(key, exportIDs: exportIDs).map { ($0, reference) } }) }
             credentials.bindings = Dictionary(uniqueKeysWithValues: credentials.bindings.compactMap { key, preset in backupKey(key, exportIDs: exportIDs).map { ($0, preset) } })
             var integrations = try InfrastructureRepository(configURL: config, profileID: profile, root: base.appendingPathComponent("Integrations")).load()
             // Docker integrations without an included record cannot safely bind to
@@ -133,6 +134,7 @@ struct BackupOperations: Codable {
                 let mapping = Dictionary(uniqueKeysWithValues: oldIDs.map { ($0, credentialIDs[value.profileID]?[$0] ?? UUID()) })
                 for index in credentials.presets.indices { credentials.presets[index].id = mapping[credentials.presets[index].id]! }
                 credentials.recordKeePass = credentials.recordKeePass.map { values in Dictionary(uniqueKeysWithValues: values.compactMap { key, reference in recordKeys[key].map { ($0, reference) } }) }
+                credentials.recordAHSPass = credentials.recordAHSPass.map { values in Dictionary(uniqueKeysWithValues: values.compactMap { key, reference in recordKeys[key].map { ($0, reference) } }) }
                 credentials.bindings = Dictionary(uniqueKeysWithValues: credentials.bindings.compactMap { key, preset in recordKeys[key].map { ($0, mapping[preset]!) } })
                 credentials.kdbxDatabases = credentials.kdbxDatabases?.map { var link = $0; link.bookmark = nil; return link }
                 credentials.requiresAuthentication = true

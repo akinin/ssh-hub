@@ -126,22 +126,24 @@ struct RecordSSHConnectionFields: View {
     private func copyPassword() {
         guard !AppAccess.shared.locked else { return }
         let revision = AppAccess.shared.authorizationRevision, profile = store.profiles.active, config = store.config.url
-        do {
-            let value: String?
-            if usesExternalCredentials {
-                guard let passwordEntry else { return }
-                let prepared = try SSHPasswordStore.preparedEntry(for: passwordEntry, config: config)
-                value = try SSHPasswordStore.password(for: prepared, config: prepared.credentialConfig(fallback: config))
-            } else { value = password.isEmpty ? try savedPassword?() : password }
-            guard !AppAccess.shared.locked, AppAccess.shared.authorizationRevision == revision, store.profiles.active == profile, store.config.url == config else { return }
-            guard let value, !value.isEmpty else { copyError = "Сохранённого пароля нет"; return }
-            let board = NSPasteboard.general; board.clearContents()
-            guard board.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")), board.setString(value, forType: .string) else { board.clearContents(); copyError = "Не удалось скопировать пароль"; return }
-            let stamp = board.changeCount
-            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { if board.changeCount == stamp { board.clearContents() } }
-            passwordCopied = true; copyError = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { passwordCopied = false }
-        } catch { copyError = "Не удалось прочитать пароль. Проверь, что база SSH Hub или KeePass разблокирована." }
+        Task {
+            do {
+                let value: String?
+                if usesExternalCredentials {
+                    guard let passwordEntry else { return }
+                    let prepared = try SSHPasswordStore.preparedEntry(for: passwordEntry, config: config)
+                    value = try await SSHPasswordStore.resolvedPassword(for: prepared, config: prepared.credentialConfig(fallback: config))
+                } else { value = password.isEmpty ? try savedPassword?() : password }
+                guard !AppAccess.shared.locked, AppAccess.shared.authorizationRevision == revision, store.profiles.active == profile, store.config.url == config else { return }
+                guard let value, !value.isEmpty else { copyError = "Сохранённого пароля нет"; return }
+                let board = NSPasteboard.general; board.clearContents()
+                guard board.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")), board.setString(value, forType: .string) else { board.clearContents(); copyError = "Не удалось скопировать пароль"; return }
+                let stamp = board.changeCount
+                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { if board.changeCount == stamp { board.clearContents() } }
+                passwordCopied = true; copyError = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { passwordCopied = false }
+            } catch is CancellationError {} catch { copyError = error.localizedDescription }
+        }
     }
 }
 struct SSHJumpPicker: View {

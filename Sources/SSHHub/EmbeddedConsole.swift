@@ -198,9 +198,20 @@ final class HubTerminalView: LocalProcessTerminalView {
                 defer { self.preflight = nil }
                 let permitted = await SSHLoginPolicy.permitsSavedPassword(for: self.entry, config: self.config)
                 guard !Task.isCancelled, !self.finished else { return }
-                var password: String?
-                if permitted { password = supplied ?? (try? SSHPasswordStore.password(for: self.entry, config: self.entry.credentialConfig(fallback: self.config))) }
-                self.launchProcess(launch, terminal: terminal, password: password, askpass: true)
+                do {
+                    let password: String?
+                    if !permitted { password = nil }
+                    else if let supplied { password = supplied }
+                    else if self.entry.usesAHSPassCredentials {
+                        password = try await SSHPasswordStore.resolvedPassword(for: self.entry, config: self.entry.credentialConfig(fallback: self.config))
+                    } else { password = try? SSHPasswordStore.password(for: self.entry, config: self.entry.credentialConfig(fallback: self.config)) }
+                    guard !Task.isCancelled, !self.finished else { return }
+                    self.launchProcess(launch, terminal: terminal, password: password, askpass: true)
+                } catch is CancellationError {} catch {
+                    guard !Task.isCancelled, !self.finished else { return }
+                    self.status = error.localizedDescription; self.finished = true
+                    terminal.feed(text: self.status + "\r\n"); self.finishEvent()
+                }
             }
         } else { launchProcess(launch, terminal: terminal, password: nil, askpass: false) }
         return terminal

@@ -230,6 +230,7 @@ struct SSHAlias: Identifiable {
     // Runtime-only binding. Never serialize a profile scope or temporary SSH target.
     var credentialRuntimeScope: String?
     var sharedCredentialScope: String?
+    var usesAHSPassCredentials = false
     var preparedConfigSource: URL?
     var preparedSSHTarget: String?
     var wireGuardRevision: String?

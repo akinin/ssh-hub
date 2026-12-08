@@ -10,8 +10,9 @@ import Network
     private let setupOnly: Bool
     var onNavigation: (() -> Void)?
     private let config: URL
-    private let credentials: (SSHAlias, URL) throws -> (String, String)?
+    private let credentials: (SSHAlias, URL) async throws -> (String, String)?
     private var loginTask: Task<Void, Never>?
+    private var httpLoginTask: Task<Void, Never>?
     private var generation = UUID()
     private var formAttempted = false
     private var usernameAttempted = false
@@ -21,10 +22,10 @@ import Network
     private var manualLogin = false
     @Published var loginStatus: String?
     var canLogin: Bool { guard !setupOnly, started, !entry.isQuickConnection, let origin = WebLoginOrigin(URL(string: entry.website ?? "")) else { return false }; return WebLoginOrigin(view.url) == origin || (view.url == nil && error != nil && WebLoginOrigin(URL(string: address)) == origin) }
-    private static func savedCredentials(_ entry: SSHAlias, _ config: URL) throws -> (String, String)? {
+    private static func savedCredentials(_ entry: SSHAlias, _ config: URL) async throws -> (String, String)? {
         let prepared = try SSHPasswordStore.preparedEntry(for: entry, config: config)
         guard !prepared.isQuickConnection, !prepared.user.isEmpty,
-              let password = try SSHPasswordStore.password(for: prepared, config: prepared.credentialConfig(fallback: config)), !password.isEmpty else { return nil }
+              let password = try await SSHPasswordStore.resolvedPassword(for: prepared, config: prepared.credentialConfig(fallback: config)), !password.isEmpty else { return nil }
         return (prepared.user, password)
     }
     var onRequestStart: (() -> Void)?
@@ -35,9 +36,9 @@ import Network
     @Published var error: String?
     convenience init(entry: SSHAlias, config: URL, setupOnly: Bool = false) { self.init(entry: entry, config: config, setupOnly: setupOnly, credentials: Self.savedCredentials) }
     #if WEB_LOGIN_TEST
-    convenience init(entry: SSHAlias, config: URL, setupOnly: Bool = false, credentialReader: @escaping (SSHAlias, URL) throws -> (String, String)?) { self.init(entry: entry, config: config, setupOnly: setupOnly, credentials: credentialReader) }
+    convenience init(entry: SSHAlias, config: URL, setupOnly: Bool = false, credentialReader: @escaping (SSHAlias, URL) async throws -> (String, String)?) { self.init(entry: entry, config: config, setupOnly: setupOnly, credentials: credentialReader) }
     #endif
-    private init(entry: SSHAlias, config: URL, setupOnly: Bool = false, credentials: @escaping (SSHAlias, URL) throws -> (String, String)?) {
+    private init(entry: SSHAlias, config: URL, setupOnly: Bool = false, credentials: @escaping (SSHAlias, URL) async throws -> (String, String)?) {
         self.entry = entry; self.config = config; self.setupOnly = setupOnly; self.credentials = credentials
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
@@ -56,7 +57,11 @@ import Network
         started = true; error = nil; view.load(URLRequest(url: url))
     }
     func stop() { started = false; stepUsername = nil; stepDeadline = nil; cancelLogin(); loginStatus = nil; manualLogin = false; view.stopLoading(); view.loadHTMLString("", baseURL: nil) }
-    private func cancelLogin() { generation = UUID(); loginTask?.cancel(); loginTask = nil }
+    private func cancelLogin() {
+        generation = UUID()
+        loginTask?.cancel(); loginTask = nil
+        httpLoginTask?.cancel(); httpLoginTask = nil
+    }
     func login() {
         guard !setupOnly, canLogin else { return }
         cancelLogin(); usernameAttempted = false; stepUsername = nil; stepDeadline = nil; formAttempted = false; httpAttempted = false; manualLogin = true
@@ -87,7 +92,7 @@ import Network
                     guard status == "ready" else { loginStatus = "Войди вручную: форма требует подтверждения или не распознана."; return }
                     if stage == "username" { usernameAttempted = true; stepDeadline = Date().addingTimeInterval(15) }
                     else { formAttempted = true } // Never automatically retry either step.
-                    guard let (username, secret) = try credentials(entry, config) else { loginStatus = "Сохрани логин и пароль в настройках записи."; return }
+                    guard let (username, secret) = try await credentials(entry, config) else { loginStatus = "Сохрани логин и пароль в настройках записи."; return }
                     guard !Task.isCancelled, generation == token, started, origin == WebLoginOrigin(view.url) else { return }
                     if stage == "password", stepUsername != username { loginStatus = "Учётные данные изменились. Начни вход заново."; return }
                     if stage == "username" { stepUsername = username }
@@ -157,13 +162,30 @@ import Network
         if (entry.transport?.webAutoLogin == true || manualLogin), !httpAttempted, !entry.isQuickConnection,
            WebLoginOrigin(URL(string: entry.website ?? ""))?.matches(space) == true {
             httpAttempted = true
-            do {
-                if let (username, password) = try credentials(entry, config), started {
-                    completionHandler(.useCredential, URLCredential(user: username, password: password, persistence: .none)); return
+            let attempt = generation
+            httpLoginTask = Task { [weak self] in
+                guard let self else { completionHandler(.cancelAuthenticationChallenge, nil); return }
+                defer { if generation == attempt { httpLoginTask = nil } }
+                do {
+                    let saved = try await credentials(entry, config)
+                    guard !Task.isCancelled, generation == attempt, started else {
+                        completionHandler(.cancelAuthenticationChallenge, nil); return
+                    }
+                    if let (username, password) = saved {
+                        completionHandler(.useCredential, URLCredential(user: username, password: password, persistence: .none))
+                    } else { promptForHTTPLogin(challenge, completionHandler: completionHandler) }
+                } catch {
+                    if !Task.isCancelled, generation == attempt, started { self.error = error.localizedDescription }
+                    completionHandler(.cancelAuthenticationChallenge, nil)
                 }
-            } catch { self.error = "Не удалось прочитать учётные данные сайта из Связки ключей."; completionHandler(.cancelAuthenticationChallenge, nil); return }
+            }
+            return
         }
-        guard challenge.previousFailureCount == 0 else { completionHandler(.cancelAuthenticationChallenge, nil); return }
+        promptForHTTPLogin(challenge, completionHandler: completionHandler)
+    }
+
+    private func promptForHTTPLogin(_ challenge: URLAuthenticationChallenge,
+                                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         let alert = NSAlert(); alert.messageText = "Вход на " + challenge.protectionSpace.host
         let stack = NSStackView(); stack.orientation = .vertical
         let user = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 26)); user.placeholderString = "Пользователь"

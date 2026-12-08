@@ -498,21 +498,27 @@ import ConsoleSupport
     }
     func copyCredential(_ entry: SSHAlias, password: Bool) {
         guard !AppAccess.shared.locked, !endingWorkspace else { return }
-        do {
-            let prepared = try SSHPasswordStore.preparedEntry(for: entry, config: config.url)
-            let value = password ? try SSHPasswordStore.password(for: prepared, config: prepared.credentialConfig(fallback: config.url)) : prepared.user
-            guard !AppAccess.shared.locked, !endingWorkspace else { return }
-            guard let value, !value.isEmpty else { notice = password ? "Сохранённого пароля нет" : "Логин не указан"; return }
-            let board = NSPasteboard.general
-            board.clearContents()
-            if password { board.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) }
-            board.setString(value, forType: .string)
-            notice = password ? "Пароль скопирован" : "Логин скопирован"
-            if password {
-                let stamp = board.changeCount
-                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { if board.changeCount == stamp { board.clearContents() } }
-            }
-        } catch { self.error = error.localizedDescription }
+        let access = AppAccess.shared.authorizationRevision, config = self.config.url, profile = profiles.active
+        let job = UUID()
+        launchTasks[job] = Task {
+            defer { launchTasks[job] = nil }
+            do {
+                let prepared = try SSHPasswordStore.preparedEntry(for: entry, config: config)
+                let value = password ? try await SSHPasswordStore.resolvedPassword(for: prepared, config: prepared.credentialConfig(fallback: config)) : prepared.user
+                guard !Task.isCancelled, !AppAccess.shared.locked, !endingWorkspace,
+                      AppAccess.shared.authorizationRevision == access, self.config.url == config, profiles.active == profile else { return }
+                guard let value, !value.isEmpty else { notice = password ? "Сохранённого пароля нет" : "Логин не указан"; return }
+                let board = NSPasteboard.general
+                board.clearContents()
+                if password { board.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) }
+                board.setString(value, forType: .string)
+                notice = password ? "Пароль скопирован" : "Логин скопирован"
+                if password {
+                    let stamp = board.changeCount
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 30) { if board.changeCount == stamp { board.clearContents() } }
+                }
+            } catch is CancellationError {} catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
     }
     func connect(_ entry: SSHAlias, newSession: Bool = false) {
         if entry.recordKind?.isStream == true, endingWorkspace || AppAccess.shared.locked { return }
@@ -1487,6 +1493,7 @@ struct AliasDetail: View {
                     if style.id == RecordAction.vpn.id { RecordWireGuardBadge(entry: entry, workspace: store.wireGuardWorkspace()) { store.selectingWireGuard = entry } }
                     else if style.id == RecordAction.keePass.id { keePassAction(style, header: true) }
                 }
+                AHSPassCredentialBadge(entry: entry, vault: store.credentialVault()) { store.edit(entry) }
                 RecordTOTPBadge(entry: entry)
             }
         }

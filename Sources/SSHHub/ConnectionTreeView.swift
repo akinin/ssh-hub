@@ -475,7 +475,8 @@ struct ConnectionTreeView: NSViewRepresentable {
                     menu.addItem(.separator()); add("Документация", "documentation"); add("Вложения", "attachments"); add("Лицензии…", "licenses"); add("Оплаты…", "payments"); add("Редактировать…", "edit"); add("Оформление карточки…", "appearance"); add("Переместить в папку…", "group")
                     add(store.isFavorite(entry) ? "Убрать из избранного" : "В избранное", "favorite")
                     if entry.canSSH { add("Сохранить как шаблон", "template") }
-                    add("Дублировать…", "duplicate"); if entry.canSSH { add("Копировать команду", "copy") }; add("Экспорт…", "export"); add("Передать в KeePass…", "keePass")
+                    add("Дублировать…", "duplicate"); if entry.canSSH { add("Копировать команду", "copy") }; add("Экспорт…", "export")
+                    if store.credentialVault().document.activeServices.usesKeePass { add("Передать в KeePass…", "keePass") }
                     if entry.canSSH, entry.localID != nil { add("Установить SSH-алиас на Mac…", "installSystemAlias") }
                     menu.addItem(.separator()); add("Удалить…", "delete")
                 } else {

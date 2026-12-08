@@ -47,7 +47,7 @@ import SwiftUI
                     ? try await certificate(host: target.host, port: target.port, access: access) : ("", "")
                 try checkAccess(access)
                 let login = entry.transport?.streamAuthentication == true ? entry.user : nil
-                let password = login == nil ? "" : try ConnectionPassword.read(entry, config: config)
+                let password = login == nil ? "" : try await ConnectionPassword.read(entry, config: config)
                 try checkAccess(access)
                 guard let url = kind.streamPlaybackURL(address, username: login, password: password) else {
                     throw ConfigError.message("Проверь логин и пароль видеопотока.")

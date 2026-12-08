@@ -81,6 +81,7 @@ struct RecordBatchView: View {
             let database = document.kdbxDatabases?.first { $0.id == reference.databaseID }?.title ?? "База недоступна"
             let entry = store.kdbx?.runtime.catalog(reference.databaseID)?.first { $0.id == reference.entryID }?.title ?? reference.entryID.uuidString
             return "KeePass · " + database + " · " + entry
+        case .ahsPass(let reference): return reference.map { "AHS Pass · " + $0.title } ?? "AHS Pass · запись не выбрана"
         }
     }
 }

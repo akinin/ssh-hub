@@ -57,14 +57,19 @@ struct SharedCredentialsView: View {
                                     Picker("Учётные данные", selection: Binding<String>(get: {
                                         let key = SharedCredentialRepository.recordKey(entry)
                                         if vault.document.recordKeePass?[key] != nil { return "keepass" }
+                                        if vault.document.recordAHSPass?[key] != nil { return "ahspass" }
                                         return vault.document.bindings[key].map { "preset:" + $0.uuidString } ?? "record"
                                     }, set: { value in
-                                        guard value != "keepass" else { return }
+                                        guard value != "keepass", value != "ahspass" else { return }
                                         do { try vault.bind(value == "record" ? nil : UUID(uuidString: String(value.dropFirst(7))), to: SharedCredentialRepository.recordKey(entry)) } catch { self.error = error.localizedDescription }
                                     })) {
                                         Text("Из записи").tag("record")
                                         if vault.document.recordKeePass?[SharedCredentialRepository.recordKey(entry)] != nil { Text("KeePass · из редактора записи").tag("keepass") }
-                                        ForEach(vault.document.presets) { preset in Text(preset.title).tag("preset:" + preset.id.uuidString) }
+                                        if vault.document.recordAHSPass?[SharedCredentialRepository.recordKey(entry)] != nil { Text("AHS Pass · из редактора записи").tag("ahspass") }
+                                        ForEach(vault.document.presets.filter {
+                                            $0.kdbx == nil || vault.document.activeServices.usesKeePass ||
+                                                vault.document.bindings[SharedCredentialRepository.recordKey(entry)] == $0.id
+                                        }) { preset in Text(preset.title).tag("preset:" + preset.id.uuidString) }
                                         if let id = vault.document.bindings[SharedCredentialRepository.recordKey(entry)], !vault.document.presets.contains(where: { $0.id == id }) { Text("Удалённый набор").tag("preset:" + id.uuidString) }
                                     }.labelsHidden().frame(width: 230)
                                 }.padding(.vertical, 6)

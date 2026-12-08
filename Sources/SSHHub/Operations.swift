@@ -61,14 +61,16 @@ extension AliasStore {
         let scope = SharedCredentialRepository(config: config.url, profileID: profiles.active).scope
         let workspace = KDBXWorkspace(unlockStorage: KDBXUnlockKeychain(scope: scope), authorized: { AppAccess.shared.enabled && !AppAccess.shared.locked }); kdbx = workspace
         _ = wireGuardWorkspace()
-        let value = SharedCredentialVault(config: config.url, profileID: profiles.active, kdbxSource: workspace.runtime); value.install(); sharedCredentials = value; reloadKeePassCopies(); return value
+        let value = SharedCredentialVault(config: config.url, profileID: profiles.active, kdbxSource: workspace.runtime,
+                                          ahsPassSource: AHSPassCredentialStore(scope: scope))
+        value.install(); sharedCredentials = value; reloadKeePassCopies(); return value
     }
     func unlockRememberedKDBX() {
         guard AppAccess.shared.enabled, !AppAccess.shared.locked, !endingWorkspace else { return }
         let vault = credentialVault()
         vault.authorizeAfterApplicationLogin()
+        guard vault.document.activeServices.usesKeePass, let workspace = kdbx else { return }
         let links = vault.document.kdbxDatabases ?? []
-        guard let workspace = kdbx else { return }
         Task { await workspace.restoreRemembered(links) }
     }
     var keePassCopyRepository: KDBXRecordCopyRepository { KDBXRecordCopyRepository(file: HubFeatureFile(feature: "KeePassCopies", config: config.url, profile: profiles.active)) }

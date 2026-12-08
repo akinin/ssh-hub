@@ -41,16 +41,65 @@ struct SharedCredentialPreset: Codable, Identifiable, Equatable {
     }
 }
 
+enum RecordCredentialServices: String, Codable {
+    case none, keePass, ahsPass, both
+    var usesKeePass: Bool { self == .keePass || self == .both }
+    var usesAHSPass: Bool { self == .ahsPass || self == .both }
+
+    init(keePass: Bool, ahsPass: Bool) {
+        switch (keePass, ahsPass) {
+        case (true, true): self = .both
+        case (true, false): self = .keePass
+        case (false, true): self = .ahsPass
+        case (false, false): self = .none
+        }
+    }
+}
+
+struct AHSPassReference: Codable, Hashable {
+    let origin: String
+    let databaseID: String
+    let id: UUID
+    let title: String
+    let username: String
+
+    static func validDatabaseID(_ value: String) -> Bool {
+        SSHConfig.matches(value, "^[A-Za-z0-9_-]{1,100}$")
+    }
+
+    var valid: Bool {
+        guard let url = URLComponents(string: origin), url.scheme == "https", url.host?.isEmpty == false,
+              url.user == nil, url.password == nil, url.path.isEmpty, url.query == nil, url.fragment == nil,
+              origin.utf8.count <= 512, Self.validDatabaseID(databaseID), !title.isEmpty,
+              title.utf8.count <= 512, username.utf8.count <= 512 else { return false }
+        return [origin, title, username].allSatisfy { !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) }
+    }
+}
+
+protocol AHSPassCredentialSource: Sendable {
+    func password(_ reference: AHSPassReference) async throws -> String
+}
+
 struct SharedCredentialDocument: Codable, Equatable {
     var presets: [SharedCredentialPreset] = []
     var bindings: [String: UUID] = [:]
     var requiresAuthentication = true
     var kdbxDatabases: [KDBXDatabaseLink]? = nil
     var recordKeePass: [String: KDBXReference]? = nil
-    var recordKeys: Set<String> { Set(bindings.keys).union((recordKeePass ?? [:]).keys) }
-    func hasBinding(_ key: String) -> Bool { bindings[key] != nil || recordKeePass?[key] != nil }
+    var recordAHSPass: [String: AHSPassReference]? = nil
+    var services: RecordCredentialServices? = nil
+    var activeServices: RecordCredentialServices { services ?? .keePass }
+    var recordKeys: Set<String> { Set(bindings.keys).union(externalKeys) }
+    var externalKeys: Set<String> { Set((recordKeePass ?? [:]).keys).union((recordAHSPass ?? [:]).keys) }
+    func hasBinding(_ key: String) -> Bool { bindings[key] != nil || recordKeePass?[key] != nil || recordAHSPass?[key] != nil }
+    mutating func removeBinding(_ key: String) {
+        bindings.removeValue(forKey: key)
+        recordKeePass?.removeValue(forKey: key)
+        recordAHSPass?.removeValue(forKey: key)
+    }
     var validation: String? {
-        guard presets.count <= 200, recordKeys.count <= 5000, Set(bindings.keys).isDisjoint(with: (recordKeePass ?? [:]).keys), Set(presets.map(\.id)).count == presets.count,
+        guard presets.count <= 200, recordKeys.count <= 5000, Set(bindings.keys).isDisjoint(with: externalKeys), Set((recordKeePass ?? [:]).keys).isDisjoint(with: (recordAHSPass ?? [:]).keys),
+              (recordAHSPass ?? [:]).values.allSatisfy(\.valid), Set(presets.map(\.id)).count == presets.count,
               recordKeys.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 8192 && !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) }) else { return "Некорректные общие учётные данные." }
         if let links = kdbxDatabases, links.count > 20 || Set(links.map(\.id)).count != links.count || !links.allSatisfy(\.valid) { return "Некорректные подключения KeePass." }
         return presets.compactMap(\.validation).first
@@ -62,22 +111,28 @@ struct SharedCredentialDocument: Codable, Equatable {
     }
     func choice(for key: String) -> RecordCredentialChoice {
         if let reference = recordKeePass?[key] { return .keePass(reference) }
+        if let reference = recordAHSPass?[key] { return .ahsPass(reference) }
         return bindings[key].map(RecordCredentialChoice.preset) ?? .record
     }
     mutating func setChoice(_ choice: RecordCredentialChoice, for key: String) throws {
-        bindings.removeValue(forKey: key); recordKeePass?.removeValue(forKey: key)
+        removeBinding(key)
         switch choice {
         case .record: break
         case .preset(let id): guard presets.contains(where: { $0.id == id }) else { throw SharedCredentialError.missing }; bindings[key] = id
         case .keePass(let reference):
             guard let reference, kdbxDatabases?.contains(where: { $0.id == reference.databaseID }) == true else { throw SharedCredentialError.invalid("Выбери запись подключённой базы KeePass.") }
             if recordKeePass == nil { recordKeePass = [:] }; recordKeePass?[key] = reference
+        case .ahsPass(let reference):
+            guard let reference, reference.valid else { throw SharedCredentialError.invalid("Выбери запись AHS Pass.") }
+            if recordAHSPass == nil { recordAHSPass = [:] }; recordAHSPass?[key] = reference
         }
     }
     mutating func moveBinding(from old: String, to new: String) {
-        guard old != new else { return }
+        guard old != new, hasBinding(old) else { return }
+        removeBinding(new)
         if let id = bindings.removeValue(forKey: old) { bindings[new] = id }
-        if let reference = recordKeePass?.removeValue(forKey: old) { if recordKeePass == nil { recordKeePass = [:] }; recordKeePass?[new] = reference }
+        if let reference = recordKeePass?.removeValue(forKey: old) { recordKeePass?[new] = reference }
+        if let reference = recordAHSPass?.removeValue(forKey: old) { recordAHSPass?[new] = reference }
     }
 }
 
@@ -223,14 +278,18 @@ final class SharedCredentialRuntime: @unchecked Sendable {
     private var wrappers = Set<URL>()
     private var originals: [String: SSHAlias] = [:]
     private let kdbx: KDBXCredentialSource?
-    init(repository: SharedCredentialRepository, document: SharedCredentialDocument, secrets: SharedCredentialSecretStorage, loadIssue: String? = nil, kdbx: KDBXCredentialSource? = nil) {
-        self.repository = repository; self.document = document; self.secrets = secrets; self.loadIssue = loadIssue; self.kdbx = kdbx
+    private let ahsPass: AHSPassCredentialSource?
+    private var revision = UUID()
+    init(repository: SharedCredentialRepository, document: SharedCredentialDocument, secrets: SharedCredentialSecretStorage, loadIssue: String? = nil, kdbx: KDBXCredentialSource? = nil, ahsPass: AHSPassCredentialSource? = nil) {
+        self.repository = repository; self.document = document; self.secrets = secrets; self.loadIssue = loadIssue; self.kdbx = kdbx; self.ahsPass = ahsPass
     }
-    func update(_ value: SharedCredentialDocument) { mutex.lock(); defer { mutex.unlock() }; document = value; loadIssue = nil }
-    private var applicationKDBXAuthorized = false
-    func authorizeKeePassAfterApplicationLogin() { mutex.lock(); defer { mutex.unlock() }; guard active else { return }; applicationKDBXAuthorized = true }
+    func update(_ value: SharedCredentialDocument) { mutex.lock(); defer { mutex.unlock() }; document = value; loadIssue = nil; revision = UUID() }
+    func credentialSourceChanged() { mutex.withLock { revision = UUID() } }
+    func lockKeePass() { mutex.withLock { kdbx?.lock() } }
+    private var appAuthorizedForExternalCredentials = false
+    func authorizeKeePassAfterApplicationLogin() { mutex.lock(); defer { mutex.unlock() }; guard active else { return }; appAuthorizedForExternalCredentials = true }
     func authorize(_ context: LAContext) { mutex.lock(); defer { mutex.unlock() }; guard active else { context.invalidate(); return }; self.context?.invalidate(); self.context = context }
-    func lock() { mutex.lock(); defer { mutex.unlock() }; context?.invalidate(); context = nil; applicationKDBXAuthorized = false; clearWrappers(); kdbx?.lock() }
+    func lock() { mutex.lock(); defer { mutex.unlock() }; context?.invalidate(); context = nil; appAuthorizedForExternalCredentials = false; revision = UUID(); clearWrappers(); kdbx?.lock() }
     func deactivate() { mutex.lock(); defer { mutex.unlock() }; active = false; lock(); kdbx?.deactivate() }
     private func clearWrappers() { for url in wrappers { try? FileManager.default.removeItem(at: url) }; wrappers.removeAll(); originals.removeAll() }
     private func matches(_ config: URL) -> Bool { config.standardizedFileURL == repository.config.standardizedFileURL }
@@ -238,17 +297,52 @@ final class SharedCredentialRuntime: @unchecked Sendable {
         guard active else { throw SharedCredentialError.inactive }
         if let loadIssue { throw SharedCredentialError.invalid(loadIssue) }
         if let scope = entry.credentialRuntimeScope ?? entry.sharedCredentialScope, scope != repository.scope { throw SharedCredentialError.inactive }
-        guard !entry.isQuickConnection, document.hasBinding(SharedCredentialRepository.recordKey(entry)) else { return nil }
-        guard let value = document.preset(for: SharedCredentialRepository.recordKey(entry)) else { throw SharedCredentialError.missing }
-        guard !document.requiresAuthentication || context != nil || (value.kdbx != nil && applicationKDBXAuthorized) else { throw SharedCredentialError.locked }; return value
+        let key = SharedCredentialRepository.recordKey(entry)
+        guard !entry.isQuickConnection, document.hasBinding(key) else { return nil }
+        if let reference = document.recordAHSPass?[key] {
+            try authorizeAHSPass()
+            return SharedCredentialPreset(title: "AHS Pass", username: reference.username, inheritsRecordAuthentication: true)
+        }
+        guard let value = document.preset(for: key) else { throw SharedCredentialError.missing }
+        if value.kdbx != nil, !document.activeServices.usesKeePass {
+            throw SharedCredentialError.invalid("KeePass отключён для этого профиля. Включи его в настройках хранилищ паролей.")
+        }
+        guard !document.requiresAuthentication || context != nil || (value.kdbx != nil && appAuthorizedForExternalCredentials) else { throw SharedCredentialError.locked }; return value
     }
     func isBound(_ entry: SSHAlias, config: URL) -> Bool { mutex.lock(); defer { mutex.unlock() }; return !entry.isQuickConnection && matches(config) && document.hasBinding(SharedCredentialRepository.recordKey(entry)) }
+    private func authorizeAHSPass() throws {
+        guard document.activeServices.usesAHSPass else { throw SharedCredentialError.invalid("AHS Pass отключён для этого профиля. Включи его в настройках хранилищ паролей.") }
+        guard !document.requiresAuthentication || context != nil || appAuthorizedForExternalCredentials else { throw SharedCredentialError.locked }
+    }
+    func externalPassword(_ entry: SSHAlias, config: URL) async throws -> SSHSharedPasswordResolution {
+        let request: (AHSPassReference, AHSPassCredentialSource, UUID)? = try mutex.withLock {
+            if let scope = entry.credentialRuntimeScope ?? entry.sharedCredentialScope, scope != repository.scope { throw SharedCredentialError.inactive }
+            guard matches(config), !entry.isQuickConnection,
+                  let reference = document.recordAHSPass?[SharedCredentialRepository.recordKey(entry)] else { return nil }
+            guard active else { throw SharedCredentialError.inactive }
+            try authorizeAHSPass()
+            guard let ahsPass else { throw SharedCredentialError.invalid("Подключи AHS Pass в настройках хранилищ паролей.") }
+            guard reference.username.isEmpty || entry.user == reference.username else { throw SharedCredentialError.changed }
+            return (reference, ahsPass, revision)
+        }
+        guard let (reference, source, expectedRevision) = request else { return .unbound }
+        try Task.checkCancellation()
+        let password = try await source.password(reference)
+        try Task.checkCancellation()
+        try mutex.withLock {
+            guard active, revision == expectedRevision else { throw SharedCredentialError.changed }
+        }
+        return .value(password)
+    }
     func password(_ entry: SSHAlias, config: URL) -> SSHSharedPasswordResolution {
         mutex.lock(); defer { mutex.unlock() }
         if let scope = entry.credentialRuntimeScope ?? entry.sharedCredentialScope, scope != repository.scope { return .blocked(SharedCredentialError.inactive.localizedDescription) }
         guard matches(config), !entry.isQuickConnection else { return .unbound }
         do {
             guard let value = try preset(entry) else { return .unbound }
+            if document.recordAHSPass?[SharedCredentialRepository.recordKey(entry)] != nil {
+                return .blocked("Пароль AHS Pass нужно получить при подключении.")
+            }
             if let reference = value.kdbx {
                 guard document.kdbxDatabases?.contains(where: { $0.id == reference.databaseID }) == true, let kdbx else { throw SharedCredentialError.invalid("Назначенная база KeePass недоступна. Подключи и разблокируй её в общих учётных данных.") }
                 return .value(try kdbx.password(reference, expectedUsername: entry.user))
@@ -279,6 +373,7 @@ final class SharedCredentialRuntime: @unchecked Sendable {
         guard !entry.canSSH || username.isEmpty || SSHConfig.matches(username, "^[A-Za-z0-9_.-]+$") else { throw SharedCredentialError.invalid("Пользователь общих учётных данных не подходит для SSH.") }
         var result = originalEntry
         result.credentialRuntimeScope = repository.scope; result.sharedCredentialScope = repository.scope; result.preparedSSHTarget = originalEntry.sshTarget
+        result.usesAHSPassCredentials = document.recordAHSPass?[key] != nil
         result.preparedConfigSource = originalEntry.connectionConfig(fallback: config)
         let direct = document.recordKeePass?[key] != nil || preset.inheritsRecordAuthentication == true
         let auth: SSHAuthentication = direct ? originalEntry.authentication : preset.authentication == .automatic ? (preset.identityFile.isEmpty ? .password : .keyAndPassword) : preset.authentication
@@ -316,24 +411,24 @@ final class SharedCredentialRuntime: @unchecked Sendable {
     @Published private(set) var authenticating = false
     private var lockObserver: NSObjectProtocol?
     private var authenticationGeneration = UUID()
-    init(config: URL, profileID: UUID, root: URL? = nil, secrets: SharedCredentialSecretStorage = SharedCredentialKeychain(), kdbxSource: KDBXCredentialSource? = nil) {
+    init(config: URL, profileID: UUID, root: URL? = nil, secrets: SharedCredentialSecretStorage = SharedCredentialKeychain(), kdbxSource: KDBXCredentialSource? = nil, ahsPassSource: AHSPassCredentialSource? = nil) {
         let repository = SharedCredentialRepository(config: config, profileID: profileID, root: root)
         self.repository = repository
         let loaded: SharedCredentialDocument
         let issue: String?
         do { loaded = try repository.load(); issue = nil } catch { loaded = SharedCredentialDocument(); issue = error.localizedDescription }
         document = loaded; loadError = issue; isLocked = loaded.requiresAuthentication
-        runtime = SharedCredentialRuntime(repository: repository, document: loaded, secrets: secrets, loadIssue: issue, kdbx: kdbxSource)
+        runtime = SharedCredentialRuntime(repository: repository, document: loaded, secrets: secrets, loadIssue: issue, kdbx: kdbxSource, ahsPass: ahsPassSource)
         lockObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.lock() } }
     }
     deinit { if let lockObserver { NSWorkspace.shared.notificationCenter.removeObserver(lockObserver) }; runtime.deactivate() }
     func install() {
         let runtime = runtime
-        SSHPasswordStore.installSharedCredentials(hasPassword: { entry, config in runtime.isBound(entry, config: config) }, password: { entry, config in runtime.password(entry, config: config) }, preparedEntry: { entry, config in try runtime.preparedEntry(entry, config: config) })
+        SSHPasswordStore.installSharedCredentials(hasPassword: { entry, config in runtime.isBound(entry, config: config) }, password: { entry, config in runtime.password(entry, config: config) }, preparedEntry: { entry, config in try runtime.preparedEntry(entry, config: config) }, externalPassword: { entry, config in try await runtime.externalPassword(entry, config: config) })
     }
     func deactivate() { authenticationGeneration = UUID(); runtime.deactivate(); isLocked = document.requiresAuthentication }
     func lock() { authenticationGeneration = UUID(); runtime.lock(); isLocked = document.requiresAuthentication }
-    // App login authorizes only KeePass references. Shared Keychain credentials and
+    // App login authorizes externally linked entries. Shared Keychain credentials and
     // metadata administration retain their separate macOS authentication gate.
     func authorizeAfterApplicationLogin() { runtime.authorizeKeePassAfterApplicationLogin() }
     func unlock() async throws {
@@ -372,6 +467,13 @@ final class SharedCredentialRuntime: @unchecked Sendable {
         if !external { try runtime.writeSecret(nil, id: id, protected: document.requiresAuthentication) }
         do { try persist(value) } catch { if !external { try? runtime.writeSecret(old, id: id, protected: document.requiresAuthentication) }; throw error }
     }
+    func setServices(_ services: RecordCredentialServices) throws {
+        guard !isLocked else { throw SharedCredentialError.locked }
+        var value = document
+        value.services = services
+        try persist(value)
+        if !services.usesKeePass { runtime.lockKeePass() }
+    }
     func saveDatabase(_ link: KDBXDatabaseLink) throws {
         guard !isLocked else { throw SharedCredentialError.locked }
         var value = document; var links = value.kdbxDatabases ?? []
@@ -400,8 +502,9 @@ final class SharedCredentialRuntime: @unchecked Sendable {
 
 // Draft only: no secret values and no writes until the surrounding editor saves.
 enum RecordCredentialChoice: Equatable, Hashable {
-    case record, preset(UUID), keePass(KDBXReference?)
+    case record, preset(UUID), keePass(KDBXReference?), ahsPass(AHSPassReference?)
     var isKeePass: Bool { if case .keePass = self { return true }; return false }
+    var isAHSPass: Bool { if case .ahsPass = self { return true }; return false }
     var isExternal: Bool { self != .record }
     static func supports(_ entry: SSHAlias) -> Bool { !entry.isQuickConnection && (entry.canSSH || entry.recordKind?.hasPassword == true || entry.recordKind?.isWeb == true) }
 }
@@ -425,7 +528,7 @@ extension SharedCredentialVault {
         guard edit.choice != edit.original || edit.sourceKey != target && edit.choice.isExternal else { return nil }
         guard !isLocked || edit.choice == edit.original else { throw SharedCredentialError.locked }
         var value = document
-        if let source = edit.sourceKey, source != target { value.bindings.removeValue(forKey: source); value.recordKeePass?.removeValue(forKey: source) }
+        if let source = edit.sourceKey, source != target { value.removeBinding(source) }
         try value.setChoice(edit.choice, for: target)
         let change = CredentialBindingChange(before: document, after: value)
         try persist(value); return change

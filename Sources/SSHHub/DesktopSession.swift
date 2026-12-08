@@ -117,29 +117,43 @@ final class DesktopFrameDelivery: @unchecked Sendable {
     init(entry: SSHAlias, config: URL) { self.entry = entry; self.config = config }
     func start() {
         guard !starting, !connected else { return }
-        do {
-            let entry = try SSHPasswordStore.preparedConnection(for: self.entry, config: config)
-            let password = try ConnectionPassword.read(entry, config: config)
-            generation = UUID(); let token = generation; displayControl = false; lastSize = .zero; clipboardChange = -1; starting = true; status = "Подключение…"; image = nil
-            let frames = DesktopFrameDelivery { [weak self] w,h,data in if self?.generation == token { self?.update(w,h,data) } }
-            if entry.recordKind == .rdp {
-                let bridge = RDPBridge(); self.bridge = bridge
-                try bridge.start(entry: entry, password: password, proxyPort: entry.networkProxyPort ?? tunnelPort, clipboard: { [weak self] text in Task { @MainActor in if self?.generation == token { self?.receiveClipboard(text) } } }, channelStatus: { [weak self] _ in Task { @MainActor in if self?.generation == token { self?.displayControl = true } } }, frame: { w,h,data in frames.submit(w,h,data) }, trust: { [weak self] certificate in
-                    var accepted = false
-                    DispatchQueue.main.sync { if self?.generation == token { accepted = self?.trust(certificate) == true } }
-                    return accepted
-                }, finished: { [weak self] text in Task { @MainActor in if self?.generation == token { self?.status = text; self?.connected = false; self?.starting = false } } })
-            } else {
-                guard let port = UInt16(entry.port), port > 0 else { throw ConfigError.message("Некорректный порт VNC.") }
-                let tunnelPort = entry.networkForwardPort ?? self.tunnelPort
-                let client = VNCConnection(host: tunnelPort == 0 ? entry.host : "127.0.0.1", port: tunnelPort == 0 ? port : UInt16(tunnelPort)); vnc = client
-                task = Task { [weak self] in
-                    do { try await client.run(password: password) { w,h,data in frames.submit(w,h,data) } }
-                    catch { if self?.generation == token { self?.status = error.localizedDescription; self?.connected = false; self?.starting = false } }
-                }
+        generation = UUID()
+        let token = generation
+        displayControl = false; lastSize = .zero; clipboardChange = -1
+        starting = true; status = "Подключение…"; image = nil
+        task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let entry = try SSHPasswordStore.preparedConnection(for: self.entry, config: config)
+                let password = try await ConnectionPassword.read(entry, config: config)
+                try Task.checkCancellation()
+                guard generation == token else { return }
+                try launch(entry, password: password, generation: token)
+            } catch {
+                guard generation == token else { return }
+                starting = false; status = error is CancellationError ? "Подключение отменено" : error.localizedDescription
             }
-        } catch is CancellationError { starting = false; status = "Подключение отменено" }
-        catch { starting = false; status = error.localizedDescription }
+        }
+    }
+
+    private func launch(_ entry: SSHAlias, password: String, generation token: UUID) throws {
+        let frames = DesktopFrameDelivery { [weak self] w,h,data in if self?.generation == token { self?.update(w,h,data) } }
+        if entry.recordKind == .rdp {
+            let bridge = RDPBridge(); self.bridge = bridge
+            try bridge.start(entry: entry, password: password, proxyPort: entry.networkProxyPort ?? tunnelPort, clipboard: { [weak self] text in Task { @MainActor in if self?.generation == token { self?.receiveClipboard(text) } } }, channelStatus: { [weak self] _ in Task { @MainActor in if self?.generation == token { self?.displayControl = true } } }, frame: { w,h,data in frames.submit(w,h,data) }, trust: { [weak self] certificate in
+                var accepted = false
+                DispatchQueue.main.sync { if self?.generation == token { accepted = self?.trust(certificate) == true } }
+                return accepted
+            }, finished: { [weak self] text in Task { @MainActor in if self?.generation == token { self?.status = text; self?.connected = false; self?.starting = false } } })
+        } else {
+            guard let port = UInt16(entry.port), port > 0 else { throw ConfigError.message("Некорректный порт VNC.") }
+            let tunnelPort = entry.networkForwardPort ?? self.tunnelPort
+            let client = VNCConnection(host: tunnelPort == 0 ? entry.host : "127.0.0.1", port: tunnelPort == 0 ? port : UInt16(tunnelPort)); vnc = client
+            task = Task { [weak self] in
+                do { try await client.run(password: password) { w,h,data in frames.submit(w,h,data) } }
+                catch { if self?.generation == token { self?.status = error.localizedDescription; self?.connected = false; self?.starting = false } }
+            }
+        }
     }
     private func trust(_ certificate: String) -> Bool {
         let key = "rdpCertificate.v1." + SHA256.hash(data: Data((entry.favoriteID + entry.host + entry.port).utf8)).map { String(format: "%02x", $0) }.joined()

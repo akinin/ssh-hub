@@ -361,7 +361,7 @@ struct TopologyTrafficPoint { let date: Date; let rx: Double; let tx: Double }
             else {
                 let autofill = entry.authentication.usesPassword ? await SSHLoginPolicy.permitsSavedPassword(for: entry, config: self.config) : false
                 try Task.checkCancellation()
-                let password = autofill ? try SSHPasswordStore.password(for: entry, config: entry.credentialConfig(fallback: self.config)) : nil
+                let password = autofill ? try await SSHPasswordStore.resolvedPassword(for: entry, config: entry.credentialConfig(fallback: self.config)) : nil
                 let server = try SSHLoginServer(password: password, destination: "Сетевая карта · " + entry.name)
                 guard let helper = Bundle.main.url(forAuxiliaryExecutable: "SSHLoginAskpass") else { server.stop(); throw ConfigError.message("Не найден помощник входа SSH.") }
                 self.login = server
