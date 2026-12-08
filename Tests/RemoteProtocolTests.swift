@@ -49,12 +49,16 @@ final class FrameCheck: @unchecked Sendable {
         for kind in RecordKind.allCases {
             var record = LocalConnectionRecord(); record.kind = kind; record.title = "Fixture"; record.host = "host.example"; record.user = "fixture"; record.port = kind.defaultPort; record.website = "https://example.com/panel/"; record.transport = ConnectionSettings(); record.transport?.container = "fixture-pod"
             if kind == .serial { record.serial = SerialSettings(); record.serial?.device = "/dev/cu.fixture" }
+            if kind.isStream { record.website = kind.rawValue + "://camera.example/stream" }
             check(record.validation == nil, "valid new record " + kind.rawValue)
             let bytes = try JSONEncoder().encode(record), decoded = try JSONDecoder().decode(LocalConnectionRecord.self,from: bytes)
             check(record == decoded, "record persistence " + kind.rawValue)
             if kind != .serial {
                 let entry = record.entry(config: root,privateConfig: root), exported = TransferAlias(entry,group: "",favorite: false,appearance: ConnectionAppearance(name: "Fixture"))
                 let transfer = try AliasTransfer.decode(AliasTransfer(aliases: [exported]).encode()); check(transfer.aliases[0].transport == record.transport, "transport export " + kind.rawValue)
+                if kind.isStream {
+                    check(transfer.aliases[0].website == record.website && transfer.aliases[0].recordKind == kind, "stream URL and protocol survive export")
+                }
             }
         }
         var record = LocalConnectionRecord(); record.kind = .docker; record.title = "Fixture"; record.transport = ConnectionSettings(); record.transport?.container = "-bad"; check(record.validation != nil,"CLI option injection rejected")
