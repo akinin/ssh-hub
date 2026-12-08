@@ -173,6 +173,8 @@ struct ConnectionTreeView: NSViewRepresentable {
         private var reminderSubscription: AnyCancellable?
         private var certificateSubscription: AnyCancellable?
         private var mfaSubscription: AnyCancellable?
+        private var credentialSubscription: AnyCancellable?
+        private weak var observedCredentials: SharedCredentialVault?
         private var roots: [TreeItem] = []
         private var lastPresentation: [String] = []
         private var updating = false
@@ -192,6 +194,12 @@ struct ConnectionTreeView: NSViewRepresentable {
         }
         func refresh() {
             guard let outline else { return }
+            if observedCredentials !== store.sharedCredentials {
+                observedCredentials = store.sharedCredentials
+                credentialSubscription = observedCredentials?.$document.sink { [weak self] _ in
+                    DispatchQueue.main.async { self?.refresh() }
+                }
+            }
             let selectedID = (outline.item(atRow: outline.selectedRow) as? TreeItem)?.node.id
             updating = true; defer { updating = false }
             let nodes = ConnectionTree.build(entries: store.filtered, groups: store.groups,
@@ -205,6 +213,7 @@ struct ConnectionTreeView: NSViewRepresentable {
                         presentation += [String(describing: store.appearance(entry).reminderAppearance), RecordReminderNotice.collect(store.appearance(entry).reminders).map(\.text).joined(separator: "\n")]
                         presentation += [store.featureTags[entry.favoriteID, default: []].map(\.rawValue).joined(separator: ","), entry.host, entry.user, entry.port, entry.authentication.rawValue, entry.recordKind?.rawValue ?? "ssh", entry.options.map(\.id).joined(separator: "\n"), store.appearance(entry).logo?.base64EncodedString() ?? "", String(store.availability.selected.contains(entry.favoriteID))]
                         presentation.append(String(store.appearance(entry).checkCertificate == true))
+                        presentation.append(ahsPassBadge(for: entry) ?? "")
                         if let result = store.certificates.results[entry.favoriteID] { presentation += [result.summary, String(result.warning), String(result.checked.timeIntervalSince1970)] }
                         if let result = store.availability.results[entry.favoriteID] { presentation += [String(result.reachable), result.detail, String(result.date.timeIntervalSince1970)] }
                     } else { presentation.append(store.folderAppearance(String(node.id.dropFirst("folder:".count))).logo?.base64EncodedString() ?? "") }
@@ -235,6 +244,13 @@ struct ConnectionTreeView: NSViewRepresentable {
                 outline.tableColumns.first?.width = max(1, scroll.contentSize.width)
                 scroll.needsLayout = true
             }
+        }
+        private func ahsPassBadge(for entry: SSHAlias) -> String? {
+            guard let document = store.sharedCredentials?.document else { return nil }
+            let bound = document.recordAHSPass?[entry.favoriteID] != nil
+            guard bound || store.ahsPassTransfers[entry.favoriteID] != nil else { return nil }
+            let state = bound ? "Вход через AHS Pass" : "Передано в AHS Pass"
+            return document.activeServices.usesAHSPass ? state : state + " · сервис отключён"
         }
         func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int { (item as? TreeItem)?.children.count ?? roots.count }
         func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any { (item as? TreeItem)?.children[index] ?? roots[index] }
@@ -397,6 +413,19 @@ struct ConnectionTreeView: NSViewRepresentable {
                 rowBadges[.certificate] = status
             }
             let settings = RecordRowBadgeSettings.decode(HubPreferences.shared.data(forKey: RecordRowBadgeSettings.key))
+            if let entry = item.node.entry, let status = ahsPassBadge(for: entry) {
+                let badge = NSTextField(labelWithString: "AHS Pass")
+                badge.font = .systemFont(ofSize: 9, weight: .semibold)
+                badge.alignment = .center
+                let tint = store.sharedCredentials?.document.activeServices.usesAHSPass == true ? NSColor.systemGreen : .systemOrange
+                badge.textColor = tint
+                badge.wantsLayer = true; badge.layer?.cornerRadius = 3
+                badge.layer?.backgroundColor = tint.withAlphaComponent(0.13).cgColor
+                badge.toolTip = status; badge.setAccessibilityLabel(status)
+                badge.translatesAutoresizingMaskIntoConstraints = false
+                badge.widthAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+                rowBadges[.ahsPass] = badge; collapsible.append(badge)
+            }
             if let entry = item.node.entry, settings.contains(where: { $0.id == RecordRowBadge.mfa.id && $0.visible }), RecordTOTPStore.has(RecordTOTPStore.account(config: store.config.url, record: entry.favoriteID)) {
                 let badge = NSImageView(); badge.image = NSImage(systemSymbolName: RecordRowBadge.mfa.icon, accessibilityDescription: "MFA настроен")
                 badge.contentTintColor = .secondaryLabelColor; badge.toolTip = "MFA · TOTP настроен"; badge.setAccessibilityLabel("MFA · TOTP настроен")
@@ -453,7 +482,8 @@ struct ConnectionTreeView: NSViewRepresentable {
             func add(_ title: String, _ action: String) {
                 let symbols = ["connect": "play.circle", "sftp": "folder", "loginNotify": "bell.badge", "external": "arrow.up.forward.square", "website": "macwindow", "browser": "arrow.up.forward.square", "dashboard": "rectangle.grid.2x2", "documentation": "doc.richtext", "attachments": "paperclip", "edit": "pencil", "appearance": "photo", "group": "folder.badge.gearshape", "favorite": "star", "template": "square.stack", "duplicate": "plus.square.on.square", "copy": "doc.on.doc", "copyUsername": "person.crop.rectangle", "copyPassword": "key", "copyTOTP": "lock.rotation", "export": "square.and.arrow.up", "delete": "trash", "record": "plus", "folder": "folder.badge.plus", "licenses": "key.horizontal", "payments": "creditcard", "folderLogo": "pencil", "subfolder": "folder.badge.plus"]
                 let item = NSMenuItem(title: title, action: #selector(menuAction(_:)), keyEquivalent: "")
-                let symbol = action == "installSystemAlias" ? "terminal" : action == "removeFolder" ? "trash" : symbols[action] ?? "circle"
+                let symbol = action == "removeFolder" ? "trash" : symbols[action]
+                    ?? CustomMenuSurface.record.definitions.first(where: { $0.id == action })?.icon ?? "circle"
                 item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
                 // Public macOS 27 API: .visible == 1. Keep the stable macOS 26 SDK build compatible with older systems.
                 if item.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) { item.setValue(1, forKey: "preferredImageVisibility") }
@@ -476,7 +506,12 @@ struct ConnectionTreeView: NSViewRepresentable {
                     add(store.isFavorite(entry) ? "Убрать из избранного" : "В избранное", "favorite")
                     if entry.canSSH { add("Сохранить как шаблон", "template") }
                     add("Дублировать…", "duplicate"); if entry.canSSH { add("Копировать команду", "copy") }; add("Экспорт…", "export")
-                    if store.credentialVault().document.activeServices.usesKeePass { add("Передать в KeePass…", "keePass") }
+                    let services = store.credentialVault().document.activeServices
+                    if services.usesKeePass { add("Передать в KeePass…", "keePass") }
+                    if services.usesAHSPass, RecordCredentialChoice.supports(entry) {
+                        add("Получить из AHS Pass…", "ahsPassReceive")
+                        add("Передать в AHS Pass…", "ahsPassSend")
+                    }
                     if entry.canSSH, entry.localID != nil { add("Установить SSH-алиас на Mac…", "installSystemAlias") }
                     menu.addItem(.separator()); add("Удалить…", "delete")
                 } else {
@@ -522,6 +557,8 @@ struct ConnectionTreeView: NSViewRepresentable {
                 case "copyTOTP": store.copyTOTP(entry)
                 case "export": store.export(entries: [entry])
                 case "keePass": store.keePassTransfer = entry
+                case "ahsPassReceive": store.openAHSPass(.receive, for: entry)
+                case "ahsPassSend": store.openAHSPass(.send, for: entry)
                 case "delete": store.prepareDelete(entry)
                 default: break
                 }

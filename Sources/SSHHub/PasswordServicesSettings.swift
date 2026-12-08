@@ -4,6 +4,7 @@ struct PasswordServicesSettings: View {
     @ObservedObject var vault: SharedCredentialVault
     @ObservedObject var workspace: KDBXWorkspace
     @State private var manageKeePass = false
+    @State private var manageAHSPass = false
     @State private var error: String?
 
     private var mode: RecordCredentialServices { vault.document.activeServices }
@@ -11,27 +12,50 @@ struct PasswordServicesSettings: View {
     var body: some View {
         Form {
             Section("Сервисы для текущего профиля") {
-                Toggle("KeePass", isOn: Binding(get: { mode.usesKeePass }, set: { change(keePass: $0, ahsPass: mode.usesAHSPass) }))
-                    .disabled(vault.isLocked)
-                Toggle("AHS Pass", isOn: Binding(get: { mode.usesAHSPass }, set: { change(keePass: mode.usesKeePass, ahsPass: $0) }))
-                    .disabled(vault.isLocked)
+                serviceRow("KeePass", enabled: Binding(get: { mode.usesKeePass }, set: { change(keePass: $0, ahsPass: mode.usesAHSPass) })) { manageKeePass = true }
+                serviceRow("AHS Pass", enabled: Binding(get: { mode.usesAHSPass }, set: { change(keePass: mode.usesKeePass, ahsPass: $0) })) { manageAHSPass = true }
                 if vault.isLocked {
                     Button("Разблокировать…") {
                         Task { do { try await vault.unlock() } catch { self.error = error.localizedDescription } }
                     }.disabled(vault.authenticating)
-                } else if mode.usesKeePass {
-                    Button("Настроить базы KeePass…", systemImage: "lock.rectangle.stack") { manageKeePass = true }
                 }
                 if let error { Text(error).font(.caption).foregroundStyle(.red) }
             }
-            if mode.usesAHSPass && !vault.isLocked { AHSPassConnectionFields(vault: vault).id(vault.repository.scope) }
         }.formStyle(.grouped)
             .sheet(isPresented: $manageKeePass) { KDBXVaultsView(vault: vault, workspace: workspace) }
+            .sheet(isPresented: $manageAHSPass) { AHSPassSettingsSheet(vault: vault) }
+    }
+
+    private func serviceRow(_ title: String, enabled: Binding<Bool>, configure: @escaping () -> Void) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+            Spacer()
+            Button("Настроить…", action: configure).accessibilityLabel("Настроить " + title)
+            Toggle(title, isOn: enabled).labelsHidden().toggleStyle(.switch)
+        }.disabled(vault.isLocked)
     }
 
     private func change(keePass: Bool, ahsPass: Bool) {
         do { try vault.setServices(RecordCredentialServices(keePass: keePass, ahsPass: ahsPass)); error = nil }
         catch { self.error = error.localizedDescription }
+    }
+}
+
+struct AHSPassSettingsSheet: View {
+    @ObservedObject var vault: SharedCredentialVault
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("Подключение AHS Pass", systemImage: "lock.rectangle.stack").font(.title2.bold())
+            Form {
+                if !vault.isLocked { AHSPassConnectionFields(vault: vault) }
+            }.formStyle(.grouped)
+            HStack {
+                Spacer()
+                Button("Готово") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.padding(22).frame(width: 740, height: 430)
     }
 }
 
@@ -48,13 +72,21 @@ private struct AHSPassConnectionFields: View {
     private var store: AHSPassCredentialStore { AHSPassCredentialStore(scope: vault.repository.scope) }
 
     var body: some View {
-        Section("Подключение AHS Pass") {
+        Section {
             Group {
-                TextField("HTTPS-адрес сервиса", text: $address, prompt: Text("https://pass.example.com"))
-                SecureField(saved ? "Новый токен (необязательно)" : "API-токен", text: $token)
-                TextField("ID базы (необязательно)", text: $databaseID)
-            }.disabled(request != nil)
-            Text("Создай отдельный API-токен с правом vault:read. Если токен ограничен базой, укажи её ID.")
+                LabeledContent("HTTPS-адрес сервиса") {
+                    TextField("HTTPS-адрес сервиса", text: $address, prompt: Text(verbatim: "https://pass.example.com"))
+                        .labelsHidden()
+                }
+                LabeledContent("API-токен") {
+                    SecureField("API-токен", text: $token, prompt: Text(saved ? "Оставь пустым, чтобы сохранить текущий" : "Вставь токен"))
+                        .labelsHidden()
+                }
+                LabeledContent("ID базы") {
+                    TextField("ID базы", text: $databaseID, prompt: Text("Необязательно")).labelsHidden()
+                }
+            }.textFieldStyle(.roundedBorder).disabled(request != nil)
+            Text("Для выбора записей нужно право vault:read, для передачи — ещё и vault:write. Если токен ограничен базой, укажи её ID.")
                 .font(.caption).foregroundStyle(.secondary)
             Button("Проверить и сохранить", systemImage: "checkmark.circle", action: save)
                 .disabled(request != nil || address.isEmpty || (!saved && token.isEmpty))
@@ -97,7 +129,8 @@ private struct AHSPassConnectionFields: View {
 struct AHSPassEntryPicker: View {
     @Environment(\.dismiss) private var dismiss
     let store: AHSPassCredentialStore
-    let choose: (AHSPassReference) -> Void
+    var recordTitle: String? = nil
+    let choose: (AHSPassReference) throws -> Void
     @State private var client: AHSPassClient?
     @State private var databases: [AHSPassClient.Database] = []
     @State private var database = ""
@@ -113,7 +146,11 @@ struct AHSPassEntryPicker: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HubSheetHeader(title: "Выбор записи AHS Pass", subtitle: "", icon: "key")
+            HubSheetHeader(title: recordTitle == nil ? "Выбор записи AHS Pass" : "Получить из AHS Pass", subtitle: recordTitle ?? "", icon: "key")
+            if recordTitle != nil {
+                Text("SSH Hub будет брать логин и пароль для этой записи из AHS Pass.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             if !databases.isEmpty {
                 Picker("База", selection: $database) {
                     ForEach(databases) { Text($0.name).tag($0.id) }
@@ -136,7 +173,11 @@ struct AHSPassEntryPicker: View {
                 if more { Button("Дальше") { load(page: page + 1) }.disabled(busy) }
                 Spacer()
                 Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Выбрать") { if let selected { choose(selected); dismiss() } }
+                Button(recordTitle == nil ? "Выбрать" : "Привязать") {
+                    guard let selected else { return }
+                    do { try choose(selected); dismiss() }
+                    catch { self.error = error.localizedDescription }
+                }
                     .buttonStyle(.borderedProminent).disabled(selected == nil || busy)
             }
         }.padding(20).frame(width: 520)

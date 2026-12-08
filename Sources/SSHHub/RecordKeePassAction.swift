@@ -31,22 +31,32 @@ struct RecordKeePassAction: View {
 }
 
 
-struct AHSPassCredentialBadge: View {
+struct AHSPassCredentialMenu: View {
     let entry: SSHAlias
     @ObservedObject var vault: SharedCredentialVault
+    let transferred: Bool
+    let run: (AHSPassRecordTarget.Action) -> Void
     let edit: () -> Void
 
     var body: some View {
-        if let reference = vault.document.recordAHSPass?[SharedCredentialRepository.recordKey(entry)] {
-            let enabled = vault.document.activeServices.usesAHSPass
-            Button(action: edit) {
-                Label("AHS Pass", systemImage: "key")
+        let bound = vault.document.recordAHSPass?[entry.favoriteID] != nil
+        let enabled = vault.document.activeServices.usesAHSPass
+        if (enabled && RecordCredentialChoice.supports(entry)) || bound || transferred {
+            Menu {
+                if enabled && RecordCredentialChoice.supports(entry) {
+                    Button("Получить из AHS Pass…", systemImage: "square.and.arrow.down") { run(.receive) }
+                    Button("Передать в AHS Pass…", systemImage: "square.and.arrow.up") { run(.send) }
+                }
+                if bound { Button("Изменить источник входа…", systemImage: "key", action: edit) }
+            } label: {
+                Label("AHS Pass", systemImage: bound || transferred ? "key.fill" : "key")
                     .font(.caption.weight(.medium))
                     .padding(.horizontal, 8).padding(.vertical, 4)
-            }.buttonStyle(.plain)
-                .foregroundStyle(enabled ? Color.primary : Color.orange)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .disabled(!enabled && !bound)
+                .foregroundStyle(!enabled ? Color.orange : (bound || transferred ? Color.green : Color.secondary))
                 .background(.quaternary, in: Capsule())
-                .help(enabled ? reference.title : "AHS Pass отключён в настройках")
+                .help(enabled ? (bound ? "Вход через AHS Pass" : (transferred ? "Передано в AHS Pass" : "Действия AHS Pass")) : "AHS Pass отключён в настройках")
         }
     }
 }

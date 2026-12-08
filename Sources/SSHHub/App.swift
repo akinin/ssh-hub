@@ -28,6 +28,8 @@ import ConsoleSupport
     @Published var batchTarget: RecordBatchTarget?
     @Published var keePassTransfer: SSHAlias?
     @Published var keePassCopies: [String: KDBXRecordCopy] = [:]
+    @Published var ahsPassTarget: AHSPassRecordTarget?
+    @Published var ahsPassTransfers: [String: UUID] = [:]
     @Published var undoBatchChange: (RecordBatchPlan, RecordBatchTarget)?
     @Published var pages: [EntryPage] = []
     @Published var workspace = WorkspaceLayout() { didSet { saveWorkspace() } }
@@ -1301,6 +1303,7 @@ struct MainView: View {
         .sheet(isPresented: $store.showingAvailability) { AvailabilityView(monitor: store.availability).environmentObject(store) }
         .sheet(item: $store.selectingWireGuard) { entry in WireGuardSelectionView(entry: entry).environmentObject(store) }
             .sheet(item: $store.keePassTransfer) { KDBXTransferView(entry: $0, vault: store.credentialVault(), workspace: store.kdbx!).environmentObject(store) }
+            .sheet(item: $store.ahsPassTarget) { AHSPassRecordActionView(target: $0, vault: store.credentialVault()).environmentObject(store) }
         .sheet(item: $store.operationsPanel) { OperationsPanelView(panel: $0).environmentObject(store) }
         .sheet(item: $store.loginNotifications) { model in LoginNotificationsView(model: model).onDisappear { model.close() } }
         .sheet(isPresented: $store.assistantExpanded, onDismiss: { if !store.assistantVisible { store.assistant?.stop() } }) { AssistantHostView(expanded: true).environmentObject(store).frame(width: 900, height: 720) }
@@ -1493,7 +1496,9 @@ struct AliasDetail: View {
                     if style.id == RecordAction.vpn.id { RecordWireGuardBadge(entry: entry, workspace: store.wireGuardWorkspace()) { store.selectingWireGuard = entry } }
                     else if style.id == RecordAction.keePass.id { keePassAction(style, header: true) }
                 }
-                AHSPassCredentialBadge(entry: entry, vault: store.credentialVault()) { store.edit(entry) }
+                AHSPassCredentialMenu(entry: entry, vault: store.credentialVault(), transferred: store.ahsPassTransfers[entry.favoriteID] != nil) { action in
+                    store.openAHSPass(action, for: entry)
+                } edit: { store.edit(entry) }
                 RecordTOTPBadge(entry: entry)
             }
         }
@@ -1565,6 +1570,8 @@ struct CreateAliasView: View {
     @State private var expectedData = Data()
     @State private var generatingKey = false
     @State private var password = ""
+    @State private var ahsPassPassword = ""
+    @State private var ahsPassSave: Task<Void, Never>?
     @State private var keepPassword = true
     @State private var storedPassword = false
     @State private var removePassword = false
@@ -1593,7 +1600,13 @@ struct CreateAliasView: View {
         return entry
     }
     private var validatedDraft: AliasDraft { var value = draft; if !aliasEnabled { value.name = "connection" }; return value }
-    private var validation: String? { totp.validation ?? credentialEdit.validation(vault: store.credentialVault()) ?? (password.contains(where: { $0.isNewline || $0 == "\0" }) ? "Пароль должен занимать одну строку." : nil) ?? (!AliasTransfer.validGroup(group) ? "Проверь путь папки." : nil) ?? appearance.validation ?? validatedDraft.validation(existing: aliasEnabled ? store.aliasNameReservations().filter { $0.id != editing?.entry.id } : []) }
+    private var validation: String? {
+        let vault = store.credentialVault()
+        return totp.validation ?? credentialEdit.validation(vault: vault) ?? credentialEdit.passwordUpdateValidation(ahsPassPassword, vault: vault)
+            ?? (password.contains(where: { $0.isNewline || $0 == "\0" }) ? "Пароль должен занимать одну строку." : nil)
+            ?? (!AliasTransfer.validGroup(group) ? "Проверь путь папки." : nil)
+            ?? appearance.validation ?? validatedDraft.validation(existing: aliasEnabled ? store.aliasNameReservations().filter { $0.id != editing?.entry.id } : [])
+    }
     private var preview: String { if !aliasEnabled { return "SSH-алиас будет удалён из общего конфига. Запись останется в SSH Hub и будет использовать отдельный конфиг подключения." }; return (editing ?? duplicating).flatMap { try? SSHConfig.editedPreview($0, draft: draft) } ?? draft.block }
     var body: some View {
         RecordEditorShell(title: duplicating != nil ? "Дублирование записи" : editing == nil ? "Новая запись · SSH" : "Редактирование записи", subtitle: "SSH · остальные параметры и комментарии сохраняются", icon: editing == nil ? "plus.square" : "pencil", sections: [.general, .connection, .key, .mfa, .availability, .commands, .licenses, .payments, .preview], selection: $editorSection) {
@@ -1624,10 +1637,14 @@ struct CreateAliasView: View {
             HStack {
                 if let message = error ?? validation { Text(message).font(.caption).foregroundStyle(error != nil ? .red : .secondary).lineLimit(2) }
                 Spacer()
+                if ahsPassSave != nil { ProgressView().controlSize(.small).accessibilityLabel("Сохранение пароля в AHS Pass") }
                 Button("Отмена", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(editing == nil ? "Создать запись" : "Сохранить") { save() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(validation != nil)
             }
-        }.dismissOnOutsideClick().onDisappear { totp.clear(); password = "" }
+        }.disabled(ahsPassSave != nil).interactiveDismissDisabled(ahsPassSave != nil)
+            .dismissOnOutsideClick(enabled: ahsPassSave == nil)
+            .onDisappear { ahsPassSave?.cancel(); ahsPassPassword = ""; totp.clear(); password = "" }
+            .onChange(of: credentialEdit.choice) { _, _ in ahsPassPassword = "" }
             .onAppear {
                 expectedData = store.data
                 let vault = store.credentialVault()
@@ -1647,7 +1664,8 @@ struct CreateAliasView: View {
     }
     private var connectionFields: some View {
         VStack(alignment: .leading, spacing: 16) {
-            RecordCredentialFields(vault: store.credentialVault(), workspace: store.kdbx!, choice: $credentialEdit.choice, username: $draft.user)
+            RecordCredentialFields(vault: store.credentialVault(), workspace: store.kdbx!, choice: $credentialEdit.choice,
+                                   username: $draft.user, replacementPassword: $ahsPassPassword)
             RecordSSHConnectionFields(host: $draft.host, appearance: $appearance, user: $draft.user, port: $draft.port, jump: $draft.jump, legacySSHCompatibility: $draft.legacySSHCompatibility, authentication: $draft.authentication, password: $password, keepPassword: $keepPassword, removePassword: $removePassword, reusePassword: canReuseSavedPassword, identifier: "alias", usesExternalCredentials: credentialEdit.choice.isExternal, changedAt: editing.map { SSHPasswordStore.changedAt(for: $0.entry, config: store.config.url) } ?? nil, savedPassword: canReuseSavedPassword ? { try SSHPasswordStore.storedPassword(for: editing!.entry, config: store.config.url) } : nil, passwordEntry: credentialEdit.choice == credentialEdit.original ? installationEntry : nil)
             Divider()
             if editing != nil {
@@ -1670,7 +1688,36 @@ struct CreateAliasView: View {
         }
     }
     func save() {
-        guard validation == nil else { return }
+        guard validation == nil, ahsPassSave == nil else { return }
+        guard !ahsPassPassword.isEmpty else { saveLocal(); return }
+        let context = AHSPassPasswordSave(store: store, edit: credentialEdit, target: credentialTarget.favoriteID)
+        let replacement = ahsPassPassword
+        error = nil
+        ahsPassSave = Task {
+            defer { ahsPassSave = nil }
+            do {
+                try context.check()
+                if let snapshot = editing ?? duplicating {
+                    guard try Data(contentsOf: snapshot.entry.source) == snapshot.data else {
+                        throw ConfigError.message("SSH-конфиг изменился. Открой редактор заново.")
+                    }
+                } else if try store.config.load().data != expectedData {
+                    throw ConfigError.message("SSH-конфиг изменился. Открой редактор заново.")
+                }
+                try await context.update(replacement)
+            } catch is CancellationError { return }
+            catch { self.error = error.localizedDescription; return }
+            ahsPassPassword = ""
+            do { try context.check() }
+            catch {
+                if !Task.isCancelled { self.error = "Пароль в AHS Pass обновлён. Изменения в SSH Hub не сохранены. " + error.localizedDescription }
+                return
+            }
+            saveLocal(ahsPassUpdated: true)
+        }
+    }
+
+    private func saveLocal(ahsPassUpdated: Bool = false) {
         let keepPassword = draft.authentication == .key || self.keepPassword
         let removePassword = draft.authentication != .key && self.removePassword
         let target = credentialTarget
@@ -1740,7 +1787,7 @@ struct CreateAliasView: View {
             var message = error.localizedDescription
             do { try undoTOTP?() } catch { message += "\nНе удалось откатить MFA: " + error.localizedDescription }
             do { try store.rollbackCredentialEdit(bindingChange) } catch { message += "\nНе удалось откатить привязку учётных данных: " + error.localizedDescription }
-            self.error = message
+            self.error = ahsPassUpdated ? "Пароль в AHS Pass обновлён. " + message : message
         }
     }
     private func applyPreferences() {

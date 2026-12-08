@@ -185,4 +185,83 @@ final class VaultRenderingTests: XCTestCase {
         try render("upgrade", VaultGateView(session: session, model: model), width: 720, height: 640)
         model.lock()
     }
+
+    @MainActor func testAHSPassBadgeShowsForTransferAndBinding() throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-hub-ahspass-row-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer {
+            PortableSecretBridge.install(read: nil, write: nil)
+            HubPaths.testingRoot = nil
+            AppAccess.testingInstance = nil
+            try? FileManager.default.removeItem(at: root)
+        }
+        HubPaths.testingRoot = root
+        AppAccess.testingInstance = AppAccess(storage: RenderingAccess(), databaseGate: true)
+        let model = VaultWorkspace(config: root.appendingPathComponent("config"), file: root.appendingPathComponent("vault.sqlite3"))
+        model.installBridge()
+        let session = HubSession(vault: model)
+        try model.createEmpty(password: "owned-ahs-pass-rendering-password")
+        defer { model.lock() }
+        let database = try XCTUnwrap(model.database)
+        let profileData = try XCTUnwrap(database.get("app/profiles"))
+        let profiles = try JSONDecoder().decode(HubProfiles.self, from: profileData)
+        let repository = SharedCredentialRepository(config: model.config, profileID: profiles.active)
+        try repository.write(SharedCredentialDocument(requiresAuthentication: false), expected: repository.load())
+        session.start()
+        let store = try XCTUnwrap(session.store)
+        var record = LocalConnectionRecord()
+        record.host = "127.0.0.1"
+        record.title = "Fixture"
+        try store.commitRecord(record, expected: [], appearance: .init(), group: "", ssh: nil, template: nil)
+        let entry = try XCTUnwrap(store.profileEntries.first)
+        let vault = store.credentialVault()
+        try vault.setServices(.both)
+
+        let outline = NSOutlineView()
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("connection"))
+        outline.addTableColumn(column)
+        outline.outlineTableColumn = column
+        let coordinator = ConnectionTreeView.Coordinator(store: store)
+        coordinator.outline = outline
+        outline.dataSource = coordinator
+        outline.delegate = coordinator
+        func badge() throws -> NSTextField? {
+            coordinator.refresh()
+            let item = coordinator.outlineView(outline, child: 0, ofItem: nil)
+            let view = try XCTUnwrap(coordinator.outlineView(outline, viewFor: column, item: item))
+            let stack = try XCTUnwrap(view.subviews.compactMap { $0 as? NSStackView }.first)
+            return stack.views.compactMap { $0 as? NSTextField }.first { $0.stringValue == "AHS Pass" }
+        }
+
+        let reference = AHSPassReference(origin: "https://pass.example.test", databaseID: "owned",
+                                         id: UUID(), title: "Fixture", username: "operator")
+        XCTAssertNil(try badge())
+        try store.rememberAHSPassTransfer(reference, key: entry.favoriteID)
+        XCTAssertEqual(try badge()?.toolTip, "Передано в AHS Pass")
+        XCTAssertEqual(vault.document.choice(for: entry.favoriteID), .record)
+        var edit = RecordCredentialEdit(key: entry.favoriteID, document: vault.document, scope: vault.repository.scope)
+        edit.choice = .ahsPass(reference)
+        _ = try store.applyCredentialEdit(edit, target: entry.favoriteID)
+        XCTAssertEqual(try badge()?.toolTip, "Вход через AHS Pass")
+
+        if ProcessInfo.processInfo.environment["SSH_HUB_RENDER_VAULT_QA"] == "1" {
+            func render<V: View>(_ name: String, _ content: V, width: CGFloat, height: CGFloat) throws {
+                let view = NSHostingView(rootView: content.frame(width: width, height: height).preferredColorScheme(.dark))
+                view.frame = NSRect(x: 0, y: 0, width: width, height: height)
+                let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                window.appearance = NSAppearance(named: .darkAqua)
+                window.contentView = view
+                defer { window.contentView = nil }
+                view.layoutSubtreeIfNeeded()
+                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                    .write(to: URL(fileURLWithPath: "/private/tmp/ssh-hub-vault-" + name + ".png"))
+            }
+            try render("password-services", PasswordServicesSettings(vault: vault, workspace: try XCTUnwrap(store.kdbx)), width: 740, height: 300)
+            try render("ahs-pass-settings", AHSPassSettingsSheet(vault: vault), width: 740, height: 430)
+            try render("ahs-pass-badge", ConnectionTreeView().environmentObject(store), width: 360, height: 120)
+        }
+    }
 }

@@ -34,6 +34,13 @@ extension AliasStore {
                 let copies = KDBXRecordCopyRepository(file: HubFeatureFile(feature: "KeePassCopies", config: config.url, profile: profile.id))
                 var copied = try copies.load()
                 if let value = copied.removeValue(forKey: old) { copied[new] = value; try copies.file.write(copied); if profile.id == profiles.active { keePassCopies = copied } }
+                let marksFile = ahsPassMarksFile(profile: profile.id)
+                var marks = try marksFile.load([String: UUID].self, fallback: [:])
+                if let id = marks.removeValue(forKey: old) {
+                    marks[new] = id
+                    try marksFile.write(marks)
+                    if profile.id == profiles.active { ahsPassTransfers = marks }
+                }
                 let repository = SharedCredentialRepository(config: config.url, profileID: profile.id)
                 if profile.id == profiles.active { try credentialVault().moveBinding(from: old, to: new) }
                 else { let before = try repository.load(); var after = before; after.moveBinding(from: old, to: new); if before != after { try repository.write(after, expected: before) } }
@@ -63,7 +70,10 @@ extension AliasStore {
         _ = wireGuardWorkspace()
         let value = SharedCredentialVault(config: config.url, profileID: profiles.active, kdbxSource: workspace.runtime,
                                           ahsPassSource: AHSPassCredentialStore(scope: scope))
-        value.install(); sharedCredentials = value; reloadKeePassCopies(); return value
+        value.install(); sharedCredentials = value; reloadKeePassCopies()
+        do { ahsPassTransfers = try ahsPassMarksFile(profile: profiles.active).load([String: UUID].self, fallback: [:]) }
+        catch { ahsPassTransfers = [:]; self.error = error.localizedDescription }
+        return value
     }
     func unlockRememberedKDBX() {
         guard AppAccess.shared.enabled, !AppAccess.shared.locked, !endingWorkspace else { return }
@@ -117,6 +127,7 @@ extension AliasStore {
         scanner.cancel(clear: true); tools.audits.stop(clear: true); tools.nuclei.cancel(clear: true)
         wireGuard?.suspend()
         keePassTransfer = nil
+        ahsPassTarget = nil
         AssistantAPI.stopAll(); assistant?.stop(); assistantCommandTask?.cancel(); assistantCommandTask = nil; assistantCommandRunID = nil
         MonitoringInstallationModel.stopAll(); LoginNotificationModel.stopAll(); loginNotifications?.close()
         infrastructure?.stop(); monitoring?.stop(); maintenance?.stop(); sharedCredentials?.lock()
@@ -126,6 +137,7 @@ extension AliasStore {
             operationsPanel = nil; assistantVisible = false; assistantExpanded = false; assistantCommandReview = nil; assistantProposalReview = nil; assistantRecordDraft = nil; assistantAppliedActions = []; assistant = nil; infrastructureImport = nil
             wireGuard = nil
             sharedCredentials?.deactivate(); sharedCredentials = nil; kdbx?.cancel(); kdbx = nil
+            ahsPassTransfers = [:]
             infrastructure = nil; monitoring = nil; maintenance = nil
         }
     }

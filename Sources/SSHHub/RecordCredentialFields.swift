@@ -5,6 +5,7 @@ struct RecordCredentialFields: View {
     @ObservedObject var workspace: KDBXWorkspace
     @Binding var choice: RecordCredentialChoice
     @Binding var username: String
+    var replacementPassword: Binding<String>? = nil
     @State private var picking = false
     @State private var managing = false
     @State private var pickingAHSPass = false
@@ -53,6 +54,15 @@ struct RecordCredentialFields: View {
                         Text(reference.title + (reference.username.isEmpty ? "" : " · " + reference.username)).font(.callout)
                     }
                     Button("Выбрать запись AHS Pass…", systemImage: "key") { pickingAHSPass = true }
+                    if reference != nil, let replacementPassword {
+                        RecordFieldRow("Новый пароль") {
+                            LeadingSecureField(prompt: "Оставь пустым, чтобы не менять", text: replacementPassword)
+                                .textFieldStyle(.roundedBorder)
+                                .accessibilityIdentifier("recordAHSPassNewPassword")
+                        }
+                        Text("«Сохранить» обновит пароль выбранной записи в AHS Pass.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 if choice.isKeePass || choice.isAHSPass {
                     let enabled = choice.isKeePass ? vault.document.activeServices.usesKeePass : vault.document.activeServices.usesAHSPass
@@ -93,6 +103,57 @@ extension RecordCredentialEdit {
         }
         if case .preset(let id) = choice, choice != original, !vault.document.presets.contains(where: { $0.id == id }) { return "Общий набор больше не существует." }
         return vault.loadError
+    }
+
+    @MainActor func passwordUpdateValidation(_ password: String, vault: SharedCredentialVault) -> String? {
+        guard !password.isEmpty else { return nil }
+        guard !vault.isLocked else { return "Разблокируй учётные данные, чтобы обновить пароль в AHS Pass." }
+        guard vault.document.activeServices.usesAHSPass, case .ahsPass(.some) = choice else {
+            return "Выбери запись подключённого AHS Pass."
+        }
+        return AHSPassClient.validReplacementPassword(password) ? nil : "Новый пароль AHS Pass должен занимать одну строку до 16 КБ."
+    }
+}
+
+@MainActor struct AHSPassPasswordSave {
+    let store: AliasStore
+    let edit: RecordCredentialEdit
+    let target: String
+    private let profile: UUID
+    private let authorization: UUID
+    private let vault: SharedCredentialVault
+
+    init(store: AliasStore, edit: RecordCredentialEdit, target: String) {
+        self.store = store; self.edit = edit; self.target = target
+        profile = store.profiles.active
+        authorization = AppAccess.shared.authorizationRevision
+        vault = store.credentialVault()
+    }
+
+    func check() throws {
+        try Task.checkCancellation()
+        guard !store.endingWorkspace, !AppAccess.shared.locked, AppAccess.shared.authorizationRevision == authorization,
+              store.profiles.active == profile, store.sharedCredentials === vault,
+              vault.repository.scope == edit.scope, !vault.isLocked,
+              vault.document.activeServices.usesAHSPass else { throw SharedCredentialError.inactive }
+        if let source = edit.sourceKey {
+            guard store.profileEntries.contains(where: { $0.favoriteID == source }),
+                  vault.document.choice(for: source) == edit.original else { throw SharedCredentialError.changed }
+        }
+        if target != edit.sourceKey, vault.document.hasBinding(target) { throw SharedCredentialError.changed }
+    }
+
+    func update(_ password: String) async throws {
+        try check()
+        if let issue = edit.passwordUpdateValidation(password, vault: vault) { throw ConfigError.message(issue) }
+        guard case .ahsPass(let reference?) = edit.choice,
+              let config = try AHSPassCredentialStore(scope: edit.scope).load() else {
+            throw ConfigError.message("Подключи AHS Pass в настройках хранилищ паролей.")
+        }
+        try await AHSPassClient(config: config).updatePassword(password, reference: reference) {
+            try check()
+            guard try AHSPassCredentialStore(scope: edit.scope).load() == config else { throw SharedCredentialError.changed }
+        }
     }
 }
 extension AliasStore {

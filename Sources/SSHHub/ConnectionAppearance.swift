@@ -2,10 +2,11 @@ import Foundation
 import Darwin
 
 enum RecordRowBadge: String, CaseIterable, Identifiable {
-    case recordType, mfa, notifications, documentation, attachments, inventory, licenses, payments, availability, certificate
+    case recordType, ahsPass, mfa, notifications, documentation, attachments, inventory, licenses, payments, availability, certificate
     var id: String { rawValue }
     var title: String { switch self {
     case .recordType: return "Тип записи · SSH, WEB, RDP…"
+    case .ahsPass: return "AHS Pass"
     case .mfa: return "MFA"
     case .notifications: return "Уведомления"
     case .documentation: return "Документация"
@@ -18,6 +19,7 @@ enum RecordRowBadge: String, CaseIterable, Identifiable {
     } }
     var icon: String { switch self {
     case .recordType: return "tag"
+    case .ahsPass: return "key.fill"
     case .mfa: return "lock.rotation"
     case .notifications: return "bell.badge"
     case .documentation: return "doc.text"

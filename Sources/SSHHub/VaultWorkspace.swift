@@ -31,7 +31,7 @@ struct VaultBuiltinSnapshot: Codable {
         // encrypted in the database, but are not synchronized between devices.
         if name.hasPrefix("private-file/") {
             let path = String(name.dropFirst(13))
-            return !VaultMigrationData.isGeneratedRuntimePath(path) && !["Connections/", "Vaults/", "Updates/", "UpdateStaging/", "SessionLogs/"].contains(where: path.hasPrefix)
+            return !VaultMigrationData.isGeneratedRuntimePath(path) && !["Connections/", "Vaults/", "Updates/", "UpdateStaging/", "SessionLogs/", "AHSPassTransfers/"].contains(where: path.hasPrefix)
         }
         if name.hasPrefix("preferences/") {
             let key = String(name.dropFirst(12))

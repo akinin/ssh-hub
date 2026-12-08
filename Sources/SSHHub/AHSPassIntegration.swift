@@ -67,6 +67,42 @@ struct AHSPassClient: Sendable {
         let entries: [AHSPassReference]
         let hasNext: Bool
     }
+    struct Group: Decodable, Identifiable, Sendable {
+        let id: String
+        let name: String
+        let depth: Int
+        let writable: Bool
+        let isRecycleBin: Bool
+
+        var pickerTitle: String { String(repeating: "  ", count: min(8, max(0, depth))) + name }
+    }
+    struct Transfer: Encodable, Sendable {
+        let groupId: String
+        let title: String
+        let username: String
+        let password: String
+        let url: String
+    }
+    private struct Pagination: Decodable {
+        let page: Int
+        let pages: Int
+    }
+    private struct GroupList: Decodable {
+        let groups: [Group]
+        let pagination: Pagination
+    }
+    private struct CreatedEntry: Decodable {
+        let entry: ListedEntry
+    }
+    private struct PasswordUpdate: Encodable {
+        let databaseId: String
+        let revision: String
+        let expectedTitle: String
+        let expectedUsername: String
+        let password: String
+    }
+    private struct PasswordRevision: Decodable { let id: UUID; let revision: String }
+    private struct UpdatedPassword: Decodable { let id: UUID }
     private struct ListedEntry: Decodable {
         let id: UUID
         let title: String
@@ -82,7 +118,6 @@ struct AHSPassClient: Sendable {
         let expiryTime: String?
     }
     private struct List<Entry: Decodable>: Decodable {
-        struct Pagination: Decodable { let page: Int; let pages: Int }
         let entries: [Entry]
         let pagination: Pagination
     }
@@ -111,6 +146,66 @@ struct AHSPassClient: Sendable {
         }
         _ = try await databases(database)
         return Page(entries: values, hasNext: page < list.pagination.pages)
+    }
+
+    func writableGroups(database: String) async throws -> [Group] {
+        _ = try await databases(database)
+        var groups: [Group] = []
+        var seen = Set<String>()
+        for page in 1...20 {
+            let result: GroupList = try await request("groups", database: database, query: pageQuery(search: "", page: page))
+            try validatePage(page, actual: result.pagination.page, pages: result.pagination.pages)
+            groups += result.groups.filter { group in
+                group.writable && !group.isRecycleBin && !group.name.isEmpty &&
+                    AHSPassReference.validDatabaseID(group.id) && seen.insert(group.id).inserted
+            }
+            if page >= result.pagination.pages {
+                _ = try await databases(database)
+                return groups
+            }
+        }
+        throw ConfigError.message("В базе AHS Pass слишком много групп для выбора.")
+    }
+
+    func create(_ draft: Transfer, database: String, requestID: UUID, validate: @MainActor () throws -> Void) async throws -> AHSPassReference {
+        let proposed = AHSPassReference(origin: config.origin, databaseID: database, id: requestID, title: draft.title, username: draft.username)
+        guard proposed.valid, AHSPassReference.validDatabaseID(draft.groupId),
+              draft.password.utf8.count <= 16384, draft.url.utf8.count <= 4096 else {
+            throw ConfigError.message("Проверь название, логин и адрес записи AHS Pass.")
+        }
+        _ = try await databases(database)
+        try await validate()
+        let result: CreatedEntry = try await request("entries", database: database, method: "POST", body: JSONEncoder().encode(draft), requestID: requestID)
+        let reference = AHSPassReference(origin: config.origin, databaseID: database, id: result.entry.id,
+                                         title: result.entry.title, username: result.entry.username)
+        guard reference.valid, result.entry.entryType == nil || result.entry.entryType == "login" else {
+            throw ConfigError.message("Не удалось подтвердить создание записи. Проверь выбранную базу в AHS Pass.")
+        }
+        return reference
+    }
+
+    func updatePassword(_ password: String, reference: AHSPassReference, validate: @MainActor () throws -> Void = {}) async throws {
+        guard reference.valid, reference.origin == config.origin else {
+            throw ConfigError.message("Сервер AHS Pass изменился. Выбери запись заново.")
+        }
+        guard Self.validReplacementPassword(password) else {
+            throw ConfigError.message("Укажи новый пароль одной строкой до 16 КБ.")
+        }
+        let path = "entries/" + reference.id.uuidString.lowercased() + "/password"
+        let current: PasswordRevision = try await request(path, database: reference.databaseID)
+        guard current.id == reference.id, SSHConfig.matches(current.revision, "^[a-f0-9]{64}$") else {
+            throw ConfigError.message("AHS Pass не подтвердил версию выбранной записи.")
+        }
+        try await validate()
+        let payload = PasswordUpdate(databaseId: reference.databaseID, revision: current.revision, expectedTitle: reference.title,
+                                     expectedUsername: reference.username, password: password)
+        let response: UpdatedPassword = try await request(path,
+            database: reference.databaseID, method: "PUT", body: JSONEncoder().encode(payload), requestID: UUID())
+        guard response.id == reference.id else { throw ConfigError.message("AHS Pass не подтвердил обновление выбранной записи.") }
+    }
+
+    static func validReplacementPassword(_ password: String) -> Bool {
+        !password.isEmpty && password.utf8.count <= 16384 && !password.contains { $0 == "\0" || $0.isNewline }
     }
 
     func password(_ reference: AHSPassReference) async throws -> String {
@@ -157,7 +252,8 @@ struct AHSPassClient: Sendable {
         guard page == actual, pages >= 0 else { throw ConfigError.message("AHS Pass вернул некорректную страницу записей.") }
     }
 
-    private func request<Value: Decodable>(_ path: String, database: String?, query: [URLQueryItem] = []) async throws -> Value {
+    private func request<Value: Decodable>(_ path: String, database: String?, query: [URLQueryItem] = [],
+                                           method: String = "GET", body: Data? = nil, requestID: UUID? = nil) async throws -> Value {
         try Task.checkCancellation()
         guard database.map(AHSPassReference.validDatabaseID) ?? true,
               var address = URLComponents(string: config.origin) else { throw ConfigError.message("Некорректные данные подключения AHS Pass.") }
@@ -165,9 +261,18 @@ struct AHSPassClient: Sendable {
         address.queryItems = query.isEmpty ? nil : query
         guard let url = address.url else { throw ConfigError.message("Некорректный адрес AHS Pass.") }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer " + config.token, forHTTPHeaderField: "Authorization")
-        if let database { request.setValue("ahs_pass_database=" + database, forHTTPHeaderField: "Cookie") }
+        if let database {
+            request.setValue(database, forHTTPHeaderField: "X-AHS-Database")
+            request.setValue("ahs_pass_database=" + database, forHTTPHeaderField: "Cookie")
+        }
+        if let body, let requestID {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(requestID.uuidString, forHTTPHeaderField: "Idempotency-Key")
+        }
         let data = try await read(request)
         do { return try JSONDecoder().decode(Value.self, from: data) }
         catch { throw ConfigError.message("AHS Pass вернул ответ в неподдерживаемом формате.") }
@@ -188,7 +293,15 @@ private final class AHSPassHTTPS: NSObject, URLSessionTaskDelegate {
             let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else { throw ConfigError.message("AHS Pass вернул некорректный ответ.") }
             switch http.statusCode {
-            case 200: break
+            case 200 where request.httpMethod != "POST", 201 where request.httpMethod == "POST": break
+            case 403 where request.httpMethod == "PUT":
+                throw ConfigError.message("AHS Pass запретил изменение пароля. Проверь право vault:write и доступ к записи.")
+            case 404 where request.url?.path.hasSuffix("/password") == true:
+                throw ConfigError.message("Запись недоступна или сервер AHS Pass ещё не поддерживает смену пароля из SSH Hub.")
+            case 409 where request.httpMethod == "PUT":
+                throw ConfigError.message("Запись AHS Pass изменилась. Проверь её и повтори сохранение.")
+            case 403 where request.httpMethod == "POST":
+                throw ConfigError.message("AHS Pass запретил запись. Проверь право vault:write и доступ на изменение выбранной группы.")
             case 401, 403: throw ConfigError.message("AHS Pass отклонил токен или доступ к базе.")
             case 429: throw ConfigError.message("Достигнут лимит запросов AHS Pass. Повтори попытку позже.")
             default: throw ConfigError.message("AHS Pass не смог выполнить запрос (HTTP \(http.statusCode)).")

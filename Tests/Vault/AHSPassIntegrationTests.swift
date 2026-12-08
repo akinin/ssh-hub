@@ -35,6 +35,18 @@ final class AHSPassIntegrationTests: XCTestCase {
         XCTAssertFalse(document.hasBinding("renamed"))
     }
 
+    func testExistingMenuAndBadgeLayoutsShowNewActionsAndRespectCustomization() throws {
+        let menu = [CustomMenuItem(id: "export"), CustomMenuItem(id: "keePass"), CustomMenuItem(id: "delete")]
+        let visible = CustomMenuLayout.visible(try JSONEncoder().encode(menu), for: .record)
+        XCTAssertEqual(Array(visible.prefix(5).map(\.id)), ["export", "keePass", "ahsPassReceive", "ahsPassSend", "delete"])
+
+        let oldBadges = [RecordRowBadgeItem(id: "recordType"), RecordRowBadgeItem(id: "mfa", visible: false)]
+        let badges = RecordRowBadgeSettings.decode(try JSONEncoder().encode(oldBadges))
+        XCTAssertTrue(badges.contains(RecordRowBadgeItem(id: "ahsPass")))
+        XCTAssertTrue(badges.contains(RecordRowBadgeItem(id: "mfa", visible: false)))
+        XCTAssertFalse(VaultBuiltinSnapshot.includes("private-file/AHSPassTransfers/fixture.json"))
+    }
+
     func testOriginAndDatabaseArePinnedAndPasswordUsesExactRecordID() async throws {
         let config = try AHSPassConfiguration(address: "HTTPS://PASS.EXAMPLE.TEST:443/", token: token, databaseID: "owned")
         XCTAssertEqual(config.origin, origin)
@@ -89,6 +101,115 @@ final class AHSPassIntegrationTests: XCTestCase {
                 XCTAssertTrue(error.localizedDescription.contains(activeDatabase == "owned" ? "Логин" : "база"))
             }
         }
+    }
+
+    func testTransferUsesSelectedDatabaseAndWritableGroupWithoutExtraSecrets() async throws {
+        let config = try AHSPassConfiguration(address: origin, token: token, databaseID: "owned")
+        let id = identifier
+        let transport = AHSPassClient(config: config, read: { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "ahs_pass_database=owned")
+            switch request.url?.path {
+            case "/api/v1/databases":
+                return Data(#"{"activeDatabaseId":"owned","databases":[{"id":"owned","name":"Owned fixture"}]}"#.utf8)
+            case "/api/v1/groups":
+                let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+                if query?.first(where: { $0.name == "page" })?.value == "2" {
+                    return Data(#"{"groups":[{"id":"servers","name":"Servers","depth":1,"writable":true,"isRecycleBin":false}],"pagination":{"page":2,"pages":2}}"#.utf8)
+                }
+                return Data(#"{"groups":[{"id":"readonly","name":"Read only","depth":0,"writable":false,"isRecycleBin":false},{"id":"trash","name":"Trash","depth":0,"writable":true,"isRecycleBin":true}],"pagination":{"page":1,"pages":2}}"#.utf8)
+            default:
+                XCTAssertEqual(request.url?.path, "/api/v1/entries")
+                XCTAssertEqual(request.httpMethod, "POST")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), id.uuidString)
+                let body = try XCTUnwrap(request.httpBody)
+                XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: body), [
+                    "groupId": "servers", "title": "Test server", "username": "operator",
+                    "url": "ssh://example.test:22", "password": ""
+                ])
+                return try JSONSerialization.data(withJSONObject: [
+                    "entry": ["id": id.uuidString, "title": "Test server", "username": "operator", "entryType": "login"]
+                ])
+            }
+        })
+        let groups = try await transport.writableGroups(database: "owned")
+        XCTAssertEqual(groups.map(\.id), ["servers"])
+        let draft = AHSPassClient.Transfer(groupId: "servers", title: "Test server", username: "operator",
+                                           password: "", url: "ssh://example.test:22")
+        let created = try await transport.create(draft, database: "owned", requestID: id) {}
+        XCTAssertEqual(created, reference())
+    }
+
+    func testTransferStopsBeforePostingWhenDatabaseOrReviewIsStale() async throws {
+        let config = try AHSPassConfiguration(address: origin, token: token, databaseID: "")
+        for selected in ["other", "owned"] {
+            let transport = AHSPassClient(config: config, read: { request in
+                XCTAssertEqual(request.url?.path, "/api/v1/databases")
+                XCTAssertEqual(request.httpMethod, "GET")
+                return try JSONSerialization.data(withJSONObject: [
+                    "activeDatabaseId": selected, "databases": [["id": selected, "name": selected]]
+                ])
+            })
+            let draft = AHSPassClient.Transfer(groupId: "servers", title: "Test server", username: "operator",
+                                               password: "owned-fixture", url: "ssh://example.test:22")
+            do {
+                _ = try await transport.create(draft, database: "owned", requestID: identifier) {
+                    XCTAssertEqual(selected, "owned")
+                    throw SharedCredentialError.changed
+                }
+                XCTFail("Posted a transfer after the target changed")
+            } catch {
+                XCTAssertEqual(error as? SharedCredentialError, selected == "owned" ? .changed : nil)
+            }
+        }
+    }
+
+    func testPasswordUpdateWritesOnlyPasswordAndIdentityToExactEntry() async throws {
+        let config = try AHSPassConfiguration(address: origin, token: token, databaseID: "different-default")
+        let reference = reference()
+        let revision = String(repeating: "a", count: 64)
+        let client = AHSPassClient(config: config, read: { request in
+            XCTAssertEqual(request.url?.path, "/api/v1/entries/" + reference.id.uuidString.lowercased() + "/password")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "ahs_pass_database=owned")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-AHS-Database"), "owned")
+            if request.httpMethod == "GET" {
+                XCTAssertNil(request.httpBody)
+                return try JSONEncoder().encode(["id": reference.id.uuidString, "revision": revision])
+            }
+            XCTAssertEqual(request.httpMethod, "PUT")
+            XCTAssertNotNil(request.value(forHTTPHeaderField: "Idempotency-Key"))
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody)), [
+                "databaseId": "owned", "expectedTitle": reference.title, "expectedUsername": reference.username,
+                "password": "new-fixture", "revision": revision,
+            ])
+            return try JSONEncoder().encode(["id": reference.id])
+        })
+        try await client.updatePassword("new-fixture", reference: reference)
+
+        let noRequest = AHSPassClient(config: config, read: { _ in
+            XCTFail("An empty or invalid password must not be sent")
+            return Data()
+        })
+        for password in ["", "two\nlines", String(repeating: "a", count: 16_385)] {
+            do { try await noRequest.updatePassword(password, reference: reference); XCTFail("Invalid password") }
+            catch { XCTAssertTrue(error.localizedDescription.contains("16 КБ")) }
+        }
+    }
+
+    func testPasswordUpdateRequiresConfirmationForSelectedEntry() async throws {
+        let config = try AHSPassConfiguration(address: origin, token: token, databaseID: "")
+        let unrelated = anotherID
+        let correct = identifier
+        let client = AHSPassClient(config: config, read: { request in
+            if request.httpMethod == "GET" {
+                return try JSONEncoder().encode(["id": correct.uuidString, "revision": String(repeating: "a", count: 64)])
+            }
+            return try JSONEncoder().encode(["id": unrelated])
+        })
+        do {
+            try await client.updatePassword("new-fixture", reference: reference())
+            XCTFail("Accepted the wrong entry in the response")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("не подтвердил")) }
     }
 
     func testCredentialIsDiscardedWhenProviderLocksDuringRequest() async throws {

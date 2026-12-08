@@ -359,6 +359,8 @@ struct RecordEditorView: View {
     @State private var editorSection: RecordEditorSection = .general
     @State private var advanced = false
     @State private var password = ""
+    @State private var ahsPassPassword = ""
+    @State private var ahsPassSave: Task<Void, Never>?
     @State private var keepPassword = true
     @State private var removePassword = false
     @State private var storedPassword = false
@@ -400,7 +402,10 @@ struct RecordEditorView: View {
         if let inheritedCredential, credentialEdit.choice == inheritedCredential, !duplicateLoginMatches {
             return "Пользователь изменился. Выбери данные для входа в копию."
         }
-        if kind == .ssh || kind.hasPassword || kind.isWeb, let issue = credentialEdit.validation(vault: store.credentialVault()) { return issue }
+        if kind == .ssh || kind.hasPassword || kind.isWeb {
+            let vault = store.credentialVault()
+            if let issue = credentialEdit.validation(vault: vault) ?? credentialEdit.passwordUpdateValidation(ahsPassPassword, vault: vault) { return issue }
+        }
         if let error = appearance.validation ?? candidate.validation { return error }
         if !AliasTransfer.validGroup(group) { return "Путь папки — до 40 символов, без переносов строк." }
         if kind.isStream && candidate.transport?.streamAuthentication == true,
@@ -484,10 +489,14 @@ struct RecordEditorView: View {
             HStack {
                 if let message = error ?? validation { Text(message).font(.caption).foregroundStyle(error != nil ? .red : .secondary).lineLimit(2) }
                 Spacer()
+                if ahsPassSave != nil { ProgressView().controlSize(.small).accessibilityLabel("Сохранение пароля в AHS Pass") }
                 Button("Отмена", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(original == nil ? "Создать запись" : "Сохранить") { save() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(validation != nil)
             }
-        }.dismissOnOutsideClick().onAppear { load() }.onDisappear { password = ""; totp.clear() }
+        }.disabled(ahsPassSave != nil).interactiveDismissDisabled(ahsPassSave != nil)
+            .dismissOnOutsideClick(enabled: ahsPassSave == nil).onAppear { load() }
+            .onDisappear { ahsPassSave?.cancel(); ahsPassPassword = ""; password = ""; totp.clear() }
+            .onChange(of: credentialEdit.choice) { _, _ in ahsPassPassword = "" }
             .onChange(of: duplicateLoginMatches) { _, matches in
                 guard !matches, let inheritedCredential else { return }
                 if credentialEdit.choice == inheritedCredential { credentialEdit.choice = .record }
@@ -613,7 +622,8 @@ struct RecordEditorView: View {
         }
     }
     private var credentialFields: some View {
-        RecordCredentialFields(vault: store.credentialVault(), workspace: store.kdbx!, choice: $credentialEdit.choice, username: $record.user)
+        RecordCredentialFields(vault: store.credentialVault(), workspace: store.kdbx!, choice: $credentialEdit.choice,
+                               username: $record.user, replacementPassword: $ahsPassPassword)
     }
     private var passwordDate: Date? { savedEntry.flatMap { SSHPasswordStore.changedAt(for: $0, config: store.config.url) } }
     private var passwordReader: (() throws -> String?)? {
@@ -699,7 +709,36 @@ struct RecordEditorView: View {
         if panel.runModal() == .OK, let url = panel.url { do { record.identity = PortableSecretBridge.active ? try VaultSSHKeys.importFile(url) : url.path } catch { self.error = error.localizedDescription } }
     }
     private func save() {
-        guard validation == nil else { return }
+        guard validation == nil, ahsPassSave == nil else { return }
+        guard !ahsPassPassword.isEmpty else { saveLocal(); return }
+        let context = AHSPassPasswordSave(store: store, edit: credentialEdit, target: target.favoriteID)
+        let replacement = ahsPassPassword
+        error = nil
+        ahsPassSave = Task {
+            defer { ahsPassSave = nil }
+            do {
+                try context.check()
+                guard try store.localRepository.load() == expected else {
+                    throw ConfigError.message("Список записей изменился. Открой редактор заново.")
+                }
+                try beforeSave?()
+                if let template, let inheritedCredential, credentialEdit.choice == inheritedCredential {
+                    _ = try store.duplicateCredentialSource(template, target: target, expected: inheritedCredential)
+                }
+                try await context.update(replacement)
+            } catch is CancellationError { return }
+            catch { self.error = error.localizedDescription; return }
+            ahsPassPassword = ""
+            do { try context.check() }
+            catch {
+                if !Task.isCancelled { self.error = "Пароль в AHS Pass обновлён. Изменения в SSH Hub не сохранены. " + error.localizedDescription }
+                return
+            }
+            saveLocal(ahsPassUpdated: true)
+        }
+    }
+
+    private func saveLocal(ahsPassUpdated: Bool = false) {
         let keyOnly = kind == .ssh && candidate.authentication == .key
         let keepPassword = keyOnly || self.keepPassword
         let removePassword = !keyOnly && self.removePassword
@@ -753,7 +792,7 @@ struct RecordEditorView: View {
             if let ssh { do { _ = try store.config.undo(ssh) } catch { detail += "\nНе удалось откатить SSH-конфиг: " + error.localizedDescription } }
             if credentialChanged { do { try SSHPasswordStore.set(previousPassword, for: target, config: store.config.url) } catch { detail += "\nНе удалось восстановить пароль в базе." } }
             if !recordCommitted { do { try store.rollbackCredentialEdit(bindingChange) } catch { detail += "\nНе удалось откатить привязку учётных данных: " + error.localizedDescription } }
-            self.error = detail
+            self.error = ahsPassUpdated ? "Пароль в AHS Pass обновлён. " + detail : detail
         }
     }
 }
