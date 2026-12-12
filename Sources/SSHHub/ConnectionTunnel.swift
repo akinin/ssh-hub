@@ -30,6 +30,7 @@ enum ConnectionTunnelPort {
         let mayUseSavedPassword = gateway.authentication.usesPassword ? await SSHLoginPolicy.permitsSavedPassword(for: gateway, config: config) : false
         guard !Task.isCancelled, generation == token else { throw CancellationError() }
         let password = mayUseSavedPassword ? try await SSHPasswordStore.resolvedPassword(for: gateway, config: gateway.credentialConfig(fallback: config)) : nil
+        guard !Task.isCancelled, generation == token else { throw CancellationError() }
         let server = try SSHLoginServer(password: password, destination: "SSH-туннель · \(gateway.user)@\(gateway.host)")
         guard let helper = Bundle.main.url(forAuxiliaryExecutable: "SSHLoginAskpass") else { server.stop(); throw ConfigError.message("Не найден помощник входа SSH.") }
         login = server; environment = ["SSH_ASKPASS_REQUIRE": "force", "SSH_ASKPASS": helper.path, "SSH_HUB_LOGIN_SOCKET": server.path]

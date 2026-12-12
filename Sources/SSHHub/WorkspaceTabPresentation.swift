@@ -57,7 +57,7 @@ extension AliasStore {
             if let files = session.files { return files.connected ? "Подключено" : "Подключение по кнопке" }
             if let web = session.web { return web.error ?? (web.started ? "Открыто" : "Подключение по кнопке") }
         }
-        if let model = sftpModels[page.id] { return model.connected ? (model.busy ? model.operation : "Подключено") : "Подключение по кнопке" }
+        if let model = sftpModels[page.id] { return model.connected && model.busy ? model.operation : model.phase.title }
         if page.section == .scanner { return scanner.running || tools.runner.busy ? "Проверка выполняется" : "Инструменты" }
         return "Открыто"
     }

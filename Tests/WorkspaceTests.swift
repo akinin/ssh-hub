@@ -32,6 +32,7 @@ import Foundation
     static func main() throws {
         try streamConnections()
         try folderRenaming()
+        try environmentLabels()
         try tabReturnNavigation()
         try profileFolders()
         try namedMapSnapshots()
@@ -301,6 +302,34 @@ extension WorkspaceTests {
 }
 
 extension WorkspaceTests {
+    static func environmentLabels() throws {
+        let prod = ConnectionAppearance(environment: .init(label: .production))
+        let lab = ConnectionAppearance(environment: .init(label: .lab))
+        let edge = try RecordEnvironment.makeCustom(badge: "EDGE", title: "Филиалы", color: .green)
+        let edgeStyle = ConnectionAppearance(environment: .init(label: edge))
+        let suppress = ConnectionAppearance(environment: .init(label: nil))
+        var profiles = HubProfiles()
+        profiles.profiles[0].folderPaths = ["Sites/Switches", "Sites/Hidden", "Testing"]
+        profiles.profiles[0].folderAppearances = ["Sites": prod, "Sites/Switches": lab, "Sites/Hidden": suppress]
+        profiles.profiles[1].folderAppearances = ["Sites": ConnectionAppearance(environment: .init(label: .development))]
+        let groups = ["server": "Sites/New/Devices", "switch": "Sites/Switches/Rack"]
+        let styles = profiles.profiles[0].folderAppearances!
+        try require(RecordEnvironment.resolved(inFolder: groups["server"]!, styles: styles) == .production, "implicit subfolders inherit nearest label")
+        try require(RecordEnvironment.resolved(inFolder: groups["switch"]!, styles: styles) == .lab, "nearest labeled ancestor wins")
+        try require(RecordEnvironment.resolved(inFolder: "Sites/Switches/Rack", styles: ["Sites": prod, "Sites/Switches": edgeStyle]) == edge, "custom folder environment is inherited with its color and title")
+        try require(RecordEnvironment.resolved(.init(label: edge), inFolder: groups["switch"]!, styles: styles) == edge, "a record can override a built-in with a custom environment")
+        try require(RecordEnvironment.resolved(inFolder: "SitesOther", styles: styles) == nil, "no partial-prefix or root fallback")
+        try require(RecordEnvironment.resolved(inFolder: "Sites/Hidden/Sub", styles: styles) == nil, "folder can stop inheritance")
+        try require(RecordEnvironment.resolved(.init(label: nil), inFolder: groups["server"]!, styles: styles) == nil, "record can stop inheritance")
+        try require(RecordEnvironment.resolved(.init(label: .staging), inFolder: groups["server"]!, styles: styles) == .staging, "record override wins")
+        try require(RecordEnvironment.resolved(inFolder: groups["switch"]!, styles: profiles.profiles[1].folderAppearances!) == .development, "folder label belongs to its profile")
+        let moved = try FolderRenamePlan(profiles: profiles, groups: groups, keys: Set(groups.keys), old: "Sites", name: "Racks", appearance: prod, parent: "Testing")
+        let movedStyles = moved.profiles.profiles[0].folderAppearances!
+        try require(movedStyles["Sites"] == nil && movedStyles["Testing/Racks"] == prod && RecordEnvironment.resolved(inFolder: moved.groups["switch"]!, styles: movedStyles) == .lab, "rename and move preserve explicit subtree labels")
+        let removed = try FolderRemovalPlan(profiles: moved.profiles, groups: moved.groups, keys: Set(groups.keys), folder: "Testing/Racks/Switches")
+        try require(RecordEnvironment.resolved(inFolder: removed.groups["switch"]!, styles: removed.profiles.profiles[0].folderAppearances!) == .production, "removing a folder recomputes promoted records' labels")
+    }
+
     static func folderRenaming() throws {
         var profiles = HubProfiles(); profiles.discover(["first", "shared"]); profiles.assign("shared", to: HubProfiles.workID, enabled: true)
         profiles.profiles[0].folderPaths = ["Parent/Child", "Occupied/Child"]

@@ -92,6 +92,7 @@ final class HubTerminalView: LocalProcessTerminalView {
 
 @MainActor final class ConsoleSession: NSObject, ObservableObject, Identifiable, LocalProcessTerminalViewDelegate {
     let id: UUID
+    let requestedEntry: SSHAlias
     private(set) var entry: SSHAlias
     @Published var title: String
     let config: URL
@@ -105,6 +106,11 @@ final class HubTerminalView: LocalProcessTerminalView {
     @Published var showSearch = false
     @Published var recording = false
     @Published var loggingError: String?
+    @Published private(set) var files: SFTPModel?
+    @Published var showingFiles = false
+    private(set) var canOpenFiles = false
+    private var previousOutput: String?
+    private var previousTerminalSize: NSSize?
     private var outputLog: SessionOutputLog?
     private var diagnosticTail = Data()
     private var event: SessionEvent?
@@ -149,7 +155,7 @@ final class HubTerminalView: LocalProcessTerminalView {
         if let event { SessionJournal.shared.update(event) }
     }
     init(entry: SSHAlias, title: String, config: URL, id: UUID = UUID(), restored: Bool = false, installation: PublicKeyInstallation? = nil, password: String? = nil, authorizationCheck: (() -> Bool)? = nil, installationCompleted: ((String) -> Void)? = nil) {
-        self.entry = entry; self.title = title; self.config = config; self.id = id
+        self.requestedEntry = entry; self.entry = entry; self.title = title; self.config = config; self.id = id
         self.installationCompleted = installationCompleted
         self.installation = installation; self.initialPassword = password; self.authorizationCheck = authorizationCheck
         awaitingConnection = restored
@@ -157,8 +163,12 @@ final class HubTerminalView: LocalProcessTerminalView {
     }
     func terminal() -> LocalProcessTerminalView {
         if let view { return view }
-        let terminal = HubTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 460))
+        let terminal = HubTerminalView(frame: NSRect(origin: .zero, size: previousTerminalSize ?? NSSize(width: 800, height: 460)))
         ConsolePreferences.shared.apply(to: terminal, zoom: zoom)
+        if let previousOutput {
+            terminal.feed(text: previousOutput + "\r\n\r\n── Переподключение · новый сеанс ──\r\n")
+            self.previousOutput = nil
+        }
         terminal.canPaste = { [weak self, weak terminal] in guard let self else { return false }; return !self.finished && !self.awaitingConnection && !AppAccess.shared.locked && self.authorizationCheck?() != false && (self.installation != nil || ConsoleStore.shared.selected == self.id) && terminal?.process.running == true }
         terminal.pasteDestination = { [weak self] in self.map { $0.title + " · " + $0.entry.user + "@" + $0.entry.host + " · сеанс " + $0.id.uuidString.prefix(8) } ?? "" }
         terminal.onOutput = { [weak self] data in self?.received(data) }
@@ -184,6 +194,7 @@ final class HubTerminalView: LocalProcessTerminalView {
                 if installation != nil, AppAccess.shared.locked || authorizationCheck?() == false { throw ConfigError.message("Установка отменена: запись, профиль или авторизация изменились.") }
                 entry = try SSHPasswordStore.preparedConnection(for: entry, config: config)
                 launch = try installation.map { try ConsoleLaunch.installation($0, entry: entry, config: config) } ?? ConnectionLaunch.console(entry, config: config)
+                canOpenFiles = entry.canSSH && installation == nil
             }
             catch { status = error.localizedDescription; finished = true; terminal.feed(text: status + "\r\n"); finishEvent(); return terminal }
         }
@@ -232,10 +243,68 @@ final class HubTerminalView: LocalProcessTerminalView {
         let directory = entry.recordKind == .localShell && entry.transport?.workingDirectory.isEmpty == false ? entry.transport!.workingDirectory : NSHomeDirectory()
         terminal.startProcess(executable: launch.executable, args: launch.arguments,
                               environment: environment.map { "\($0.key)=\($0.value)" }, currentDirectory: directory)
-        if terminal.process.running { status = installation != nil ? (installation!.verifyOnly ? "Проверка ключа · " : "Установка ключа · ") + "\(installation!.loginUser(for: entry))@\(entry.host)" : entry.canSSH ? "SSH · \(entry.user)@\(entry.host)" : (entry.recordKind?.title ?? "Консоль") + " · " + title }
-        else { status = "Не удалось запустить подключение"; finished = true; login?.stop(); login = nil; finishEvent() }
+        if terminal.process.running {
+            if let installation {
+                let action = installation.verifyOnly ? "Проверка ключа" : "Установка ключа"
+                status = "\(action) · \(installation.loginUser(for: entry))@\(entry.host)"
+            } else {
+                status = entry.canSSH ? "Сеанс SSH" : (entry.recordKind?.title ?? "Консоль") + " · " + title
+            }
+        } else {
+            status = "Не удалось запустить подключение"; finished = true; login?.stop(); login = nil; finishEvent()
+        }
     }
-    func disconnect() { installationCompleted = nil; initialPassword = nil; preflight?.cancel(); preflight = nil; guard !finished else { return }; login?.stop(); login = nil; if let view { ConsoleProcess.stop(view.process) }; finished = true; status = "Отключено пользователем"; finishEvent() }
+    func toggleFiles(in store: AliasStore) {
+        guard canOpenFiles, !AppAccess.shared.locked, !store.endingWorkspace else { return }
+        if files == nil {
+            let prepared = entry
+            let original = requestedEntry
+            files = SFTPModel(entry: prepared, config: config) { [weak store] in
+                guard let store, !store.endingWorkspace, !AppAccess.shared.locked else {
+                    throw ConfigError.message("Рабочая область закрыта.")
+                }
+                if !original.isQuickConnection {
+                    guard let current = store.aliases.first(where: { $0.favoriteID == original.favoriteID }),
+                          current.canSSH, current.sshTarget == original.sshTarget, current.options == original.options,
+                          current.transport?.wireGuardID == original.transport?.wireGuardID else {
+                        throw ConfigError.message("Параметры SSH-записи изменились. Переподключи терминал и снова открой «Файлы».")
+                    }
+                }
+                return prepared
+            }
+        }
+        showingFiles.toggle()
+    }
+    func replacement(for entry: SSHAlias) -> ConsoleSession {
+        let session = ConsoleSession(entry: entry, title: title, config: config)
+        session.zoom = zoom
+        if let view {
+            if view.frame.width > 0, view.frame.height > 0 { session.previousTerminalSize = view.frame.size }
+            let buffer = view.getTerminal().getBufferAsData(kind: .normal)
+            session.previousOutput = Self.reconnectOutput(from: buffer)
+        } else {
+            session.previousOutput = previousOutput
+            session.previousTerminalSize = previousTerminalSize
+        }
+        return session
+    }
+    static func reconnectOutput(from buffer: Data) -> String? {
+        // Carry only rendered text. Feeding old PTY bytes could re-run terminal control sequences.
+        var text = String(decoding: buffer.suffix(1_048_576), as: UTF8.self)
+        while text.last == "\n" { text.removeLast() }
+        text.unicodeScalars.removeAll { scalar in
+            let value = scalar.value
+            return (value < 32 && value != 10) || (127...159).contains(value)
+        }
+        return text.isEmpty ? nil : text.replacingOccurrences(of: "\n", with: "\r\n")
+    }
+    func disconnect() {
+        files?.disconnect(); files = nil; showingFiles = false
+        installationCompleted = nil; initialPassword = nil; preflight?.cancel(); preflight = nil
+        guard !finished else { return }
+        login?.stop(); login = nil; if let view { ConsoleProcess.stop(view.process) }
+        finished = true; status = "Отключено пользователем"; finishEvent()
+    }
     nonisolated func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
     nonisolated func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
     nonisolated func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
@@ -291,8 +360,8 @@ final class HubTerminalView: LocalProcessTerminalView {
     }
     func reconnect(_ session: ConsoleSession, entry: SSHAlias) {
         guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
+        let replacement = session.replacement(for: entry)
         session.disconnect()
-        let replacement = ConsoleSession(entry: entry, title: session.title, config: session.config)
         sessions[index] = replacement
         onReplacement?(session.id, replacement.id); selected = replacement.id
     }
@@ -329,7 +398,17 @@ struct EmbeddedTerminalView: NSViewRepresentable {
 }
 
 struct ConsolePane: View {
+    let session: ConsoleSession
+    @EnvironmentObject private var store: AliasStore
+
+    var body: some View {
+        ConsolePaneContent(session: session, profile: store.profiles.active)
+    }
+}
+
+private struct ConsolePaneContent: View {
     @ObservedObject var session: ConsoleSession
+    @AppStorage private var filesPlacement: ConsoleFilesPlacement
     @ObservedObject private var consoles = ConsoleStore.shared
     @EnvironmentObject var store: AliasStore
     @ObservedObject private var preferences = ConsolePreferences.shared
@@ -338,11 +417,20 @@ struct ConsolePane: View {
     @State private var matchFound = true
     @State private var appearance = false
     @State private var compactAppearance = false
+    @State private var rowSplit = 0.4
+    @State private var columnSplit = 0.58
     @FocusState private var searchFocused: Bool
+
+    init(session: ConsoleSession, profile: UUID) {
+        self.session = session
+        _filesPlacement = AppStorage(wrappedValue: .automatic, ConsoleFilesPlacement.preferenceKey(profile: profile), store: HubPreferences.shared)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ViewThatFits(in: .horizontal) { toolbar(compact: false); toolbar(compact: true) }
                 .padding(.horizontal, 10).padding(.vertical, 8).background(.bar)
+            if session.entry.canSSH { connectionBar }
             if session.showSearch {
                 HStack {
                     TextField("Найти в выводе", text: $search).focused($searchFocused).textFieldStyle(.roundedBorder).onSubmit { find(next: true) }
@@ -353,14 +441,28 @@ struct ConsolePane: View {
                     Button { session.showSearch = false; session.view?.clearSearch() } label: { Image(systemName: "xmark").frame(width: 24, height: 20) }.help("Закрыть поиск")
                 }.buttonStyle(.bordered).controlSize(.regular).padding(8)
             }
-            if session.awaitingConnection {
-                VStack(spacing: 16) {
-                    Label("Вкладка восстановлена", systemImage: "terminal").font(.headline)
-                    Text("\(session.entry.user)@\(session.entry.host)").foregroundStyle(.secondary)
-                    Button("Подключиться") { session.resume() }.buttonStyle(.borderedProminent)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                EmbeddedTerminalView(session: session, isActive: consoles.selected == session.id).id(session.id).frame(maxWidth: .infinity, maxHeight: .infinity)
+            GeometryReader { geometry in
+                let columns = filesPlacement.usesColumns(width: geometry.size.width)
+                let length = columns ? geometry.size.width : geometry.size.height
+                let split = columns ? $columnSplit : $rowSplit
+                let showingFiles = session.showingFiles && session.files != nil
+                let terminalSize = showingFiles ? ConsoleFilesPlacement.terminalExtent(length: length, fraction: split.wrappedValue, columns: columns) : length
+                // Base each new drag (and its accessibility value) on the visible divider, even at a pane's minimum size.
+                let usable = length - WorkspaceDividerGeometry.thickness
+                let fraction = Binding<Double>(get: { usable > 0 ? Double(terminalSize / usable) : 0.5 }, set: { split.wrappedValue = $0 })
+                // AnyLayout preserves the native terminal, focus and SFTP selection when the axis changes.
+                let layout = columns ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+                layout {
+                    terminalContent.frame(width: columns ? terminalSize : geometry.size.width, height: columns ? geometry.size.height : terminalSize)
+                    if showingFiles, let model = session.files {
+                        WorkspaceDivider(columns: columns, length: length, fraction: fraction)
+                            .frame(width: columns ? WorkspaceDividerGeometry.thickness : nil, height: columns ? nil : WorkspaceDividerGeometry.thickness)
+                        SFTPView(model: model)
+                            .buttonStyle(.bordered)
+                            .background(Color(nsColor: .windowBackgroundColor))
+                            .clipped()
+                    }
+                }
             }
             if session.recording { Text("● Вывод записывается локально. Он может содержать секреты сервера.").font(.caption).foregroundStyle(.red).padding(4) }
             if let error = session.loggingError { Text(error).font(.caption).foregroundStyle(.red).padding(4) }
@@ -372,6 +474,55 @@ struct ConsolePane: View {
         .onChange(of: matchCase) { _, _ in session.view?.clearSearch(); find(next: true) }
         .onChange(of: session.showSearch) { _, value in searchFocused = value }
         .onChange(of: session.zoom) { _, _ in store.saveWorkspace() }
+    }
+    @ViewBuilder private var terminalContent: some View {
+        if session.awaitingConnection {
+            VStack(spacing: 16) {
+                Label("Вкладка восстановлена", systemImage: "terminal").font(.headline)
+                Text("\(session.entry.user)@\(session.entry.host)").foregroundStyle(.secondary)
+                Button("Подключиться") { session.resume() }.buttonStyle(.borderedProminent)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            EmbeddedTerminalView(session: session, isActive: consoles.selected == session.id).id(session.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+    private var connectionBar: some View {
+        let entry = session.entry
+        let host = entry.host.contains(":") && !entry.host.hasPrefix("[") ? "[\(entry.host)]" : entry.host
+        let jump = entry.value("ProxyJump").flatMap { $0.isEmpty || $0.lowercased() == "none" ? nil : $0 }
+        let proxy = entry.value("ProxyCommand").map { !$0.isEmpty && $0.lowercased() != "none" } == true
+        let route = jump ?? (entry.transport?.wireGuardID != nil ? "VPN" : proxy ? "ProxyCommand" : "не указан")
+        let destination = "\(entry.user)@\(host):\(entry.port)"
+        let summary = destination + "  ·  Шлюз: " + route
+        return HStack(spacing: 10) {
+            if let environment = store.recordEnvironment(session.requestedEntry) {
+                RecordEnvironmentBadge(environment: environment)
+            }
+            ViewThatFits(in: .horizontal) {
+                Text(verbatim: summary).fixedSize()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: destination)
+                    Text(verbatim: "Шлюз: " + route)
+                }
+            }
+            .font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+            .foregroundStyle(.secondary).help(summary)
+            Spacer(minLength: 0)
+            Menu {
+                Picker("Расположение файлов", selection: $filesPlacement) {
+                    ForEach(ConsoleFilesPlacement.allCases, id: \.self) { position in Text(position.title).tag(position) }
+                }.pickerStyle(.inline)
+            } label: {
+                Label("Файлы", systemImage: session.showingFiles ? "folder.fill" : "folder")
+            } primaryAction: {
+                session.toggleFiles(in: store)
+            }
+            .controlSize(.small).fixedSize()
+            .disabled(!session.canOpenFiles)
+            .help("Показать или скрыть файлы. Стрелка выбирает положение панели. В очень узком окне файлы открываются снизу.")
+            .accessibilityValue((session.showingFiles ? "Панель открыта" : "Панель скрыта") + ", " + filesPlacement.title)
+        }.padding(.horizontal, 10).padding(.bottom, 7).background(.bar)
     }
     private func toolbar(compact: Bool) -> some View {
             HStack(spacing: 10) {
@@ -399,7 +550,7 @@ struct ConsolePane: View {
                 Button("Дублировать", systemImage: "plus.square.on.square") { store.connect(store.aliases.first { $0.favoriteID == session.entry.favoriteID } ?? session.entry, newSession: true) }.labelStyle(.iconOnly).help("Дублировать SSH-сеанс").disabled(session.entry.recordKind == .serial)
                 }
                 if session.finished {
-                    Button("Подключиться снова", systemImage: "arrow.clockwise") { store.connect(store.aliases.first { $0.favoriteID == session.entry.favoriteID } ?? session.entry, newSession: true) }.labelStyle(.iconOnly).help("Подключиться снова")
+                    Button("Подключиться снова", systemImage: "arrow.clockwise") { store.reconnectConsole(session) }.labelStyle(.iconOnly).help("Подключиться снова")
                 }
                 Button { analyzeSelection() } label: { Image(systemName: "sparkles") }.help("Разобрать выделенный вывод с ИИ").accessibilityLabel("Разобрать выделенный вывод с ИИ")
             }.controlSize(.small)
@@ -429,7 +580,12 @@ struct ConsoleTab: View {
         HStack(spacing: 7) {
             if store.tabStyle(.console(session.id)).isPinned { Image(systemName: "pin.fill").font(.caption2) }
             Button { consoles.selected = session.id } label: {
-                HStack(spacing: 5) { Circle().fill(session.finished ? Color.gray : session.awaitingConnection ? .orange : .green).frame(width: 5, height: 5).help(session.finished ? "Сеанс завершён" : session.awaitingConnection ? "Подключение по кнопке" : "Процесс консоли работает"); Image(systemName: entry.recordKind?.icon ?? "terminal"); Text(displayTitle).lineLimit(1).frame(maxWidth: 175) }
+                HStack(spacing: 5) {
+                    Circle().fill(session.finished ? Color.gray : session.awaitingConnection ? .orange : .green).frame(width: 5, height: 5).help(session.finished ? "Сеанс завершён" : session.awaitingConnection ? "Подключение по кнопке" : "Процесс консоли работает")
+                    Image(systemName: entry.recordKind?.icon ?? "terminal")
+                    Text(displayTitle).lineLimit(1).frame(maxWidth: 175)
+                    if let environment = store.recordEnvironment(session.requestedEntry) { RecordEnvironmentBadge(environment: environment) }
+                }
             }.buttonStyle(.plain)
             WorkspaceTabClose(action: { store.closeConsole(session) }, disabled: !store.canClose(.console(session.id)), title: displayTitle)
         }.padding(.horizontal, 9).frame(height: 28)
@@ -456,7 +612,7 @@ struct ConsoleTab: View {
                 if entry.canSSH { Button("WinBox", systemImage: "network") { store.openPage(entry, section: .winbox) } }
                 }
                 Divider()
-                Button("Переподключиться", systemImage: "arrow.clockwise") { consoles.reconnect(session, entry: entry); if entry.canSSH { store.recordConnection(entry, kind: .ssh) } }
+                Button("Переподключиться", systemImage: "arrow.clockwise") { store.reconnectConsole(session) }
                 Button("Дублировать вкладку", systemImage: "plus.square.on.square") { consoles.connect(entry, title: session.title, config: session.config, newSession: true); if entry.canSSH { store.recordConnection(entry, kind: .ssh) } }.disabled(entry.recordKind == .serial)
                 Divider()
                 Menu("Буфер обмена") {
@@ -477,5 +633,13 @@ struct ConsoleTab: View {
             .onChange(of: session.title) { _, _ in store.saveWorkspace() }
             .help(store.tabInformation(entry: entry, title: session.title, kind: entry.recordKind?.title ?? "SSH", state: entry.recordKind == .serial ? (entry.serial?.summary ?? "Serial") + " · " + session.status : session.status))
             .modifier(WorkspaceTabChrome(selected: store.tabSelected(.console(session.id)), tint: store.tabColor(.console(session.id)) ?? .accentColor))
+    }
+}
+
+extension AliasStore {
+    func reconnectConsole(_ session: ConsoleSession) {
+        let entry = aliases.first { $0.favoriteID == session.requestedEntry.favoriteID } ?? session.requestedEntry
+        ConsoleStore.shared.reconnect(session, entry: entry)
+        if entry.canSSH { recordConnection(entry, kind: .ssh) }
     }
 }

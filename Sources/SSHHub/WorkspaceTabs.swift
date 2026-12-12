@@ -77,7 +77,14 @@ struct WorkspacePageTab: View {
         let _ = stateRevision
         HStack(spacing: 6) {
             if store.tabStyle(.page(page.id)).isPinned { Image(systemName: "pin.fill").font(.caption2) }
-            Button { store.selectPage(page) } label: { Label(title, systemImage: page.section.icon).lineLimit(1).frame(maxWidth: 175) }.buttonStyle(.plain)
+            Button { store.selectPage(page) } label: {
+                HStack(spacing: 5) {
+                    Label(title, systemImage: page.section.icon).lineLimit(1).frame(maxWidth: 175)
+                    if let entry = store.entry(for: page), let environment = store.recordEnvironment(entry) {
+                        RecordEnvironmentBadge(environment: environment)
+                    }
+                }
+            }.buttonStyle(.plain)
             WorkspaceTabClose(action: { store.closePage(page) }, disabled: !store.canClose(.page(page.id)), title: title)
         }.padding(.horizontal, 9).frame(height: 28)
             .contentShape(Rectangle()).onTapGesture { store.selectPage(page) }

@@ -2,10 +2,11 @@ import Foundation
 import Darwin
 
 enum RecordRowBadge: String, CaseIterable, Identifiable {
-    case recordType, ahsPass, mfa, notifications, documentation, attachments, inventory, licenses, payments, availability, certificate
+    case recordType, environment, ahsPass, mfa, notifications, documentation, attachments, inventory, licenses, payments, availability, certificate
     var id: String { rawValue }
     var title: String { switch self {
     case .recordType: return "Тип записи · SSH, WEB, RDP…"
+    case .environment: return "Метка окружения"
     case .ahsPass: return "AHS Pass"
     case .mfa: return "MFA"
     case .notifications: return "Уведомления"
@@ -19,6 +20,7 @@ enum RecordRowBadge: String, CaseIterable, Identifiable {
     } }
     var icon: String { switch self {
     case .recordType: return "tag"
+    case .environment: return "flag"
     case .ahsPass: return "key.fill"
     case .mfa: return "lock.rotation"
     case .notifications: return "bell.badge"
@@ -45,6 +47,131 @@ enum RecordRowBadgeSettings {
     }
 }
 
+enum RecordEnvironmentColor: String, Codable, CaseIterable {
+    case red, orange, yellow, green, teal, blue, purple, pink, gray
+
+    var title: String {
+        switch self {
+        case .red: return "Красный"
+        case .orange: return "Оранжевый"
+        case .yellow: return "Жёлтый"
+        case .green: return "Зелёный"
+        case .teal: return "Бирюзовый"
+        case .blue: return "Синий"
+        case .purple: return "Фиолетовый"
+        case .pink: return "Розовый"
+        case .gray: return "Серый"
+        }
+    }
+}
+
+struct CustomRecordEnvironment: Codable, Hashable {
+    let badge: String
+    let title: String?
+    let color: RecordEnvironmentColor
+
+    fileprivate init(badge: String, title: String?, color: RecordEnvironmentColor) throws {
+        let code = badge.trimmingCharacters(in: .whitespaces).precomposedStringWithCanonicalMapping
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        guard (1...12).contains(code.count), code.utf8.count <= 64,
+              code.contains(where: { $0.isLetter || $0.isNumber }),
+              code.unicodeScalars.allSatisfy({ allowed.contains($0) && !$0.properties.isDefaultIgnorableCodePoint }) else {
+            throw ConfigError.message("Код метки должен содержать от 1 до 12 символов. Используй буквы или цифры. Допустимы также дефис, точка и подчёркивание.")
+        }
+        guard !RecordEnvironment.presets.contains(where: { $0.id == RecordEnvironment.identifier(for: code) }) else {
+            throw ConfigError.message("Метка с таким кодом уже есть среди встроенных.")
+        }
+        let title = (title ?? "").trimmingCharacters(in: .whitespaces).precomposedStringWithCanonicalMapping
+        guard title.count <= 80, title.utf8.count <= 320,
+              !title.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) }) else {
+            throw ConfigError.message("Название метки должно занимать одну строку до 80 символов.")
+        }
+        self.badge = code
+        self.title = title.isEmpty ? nil : title
+        self.color = color
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(badge: fields.decode(String.self, forKey: .badge),
+                      title: fields.decodeIfPresent(String.self, forKey: .title),
+                      color: fields.decode(RecordEnvironmentColor.self, forKey: .color))
+    }
+}
+
+enum RecordEnvironment: Codable, Hashable, Identifiable {
+    case production, staging, development, lab
+    case custom(CustomRecordEnvironment)
+
+    static let presets: [Self] = [.production, .staging, .development, .lab]
+    static var allCases: [Self] { presets }
+    static func makeCustom(badge: String, title: String = "", color: RecordEnvironmentColor) throws -> Self {
+        .custom(try CustomRecordEnvironment(badge: badge, title: title, color: color))
+    }
+    static func identifier(for code: String) -> String {
+        code.trimmingCharacters(in: .whitespaces)
+            .folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .precomposedStringWithCanonicalMapping
+    }
+    var id: String { Self.identifier(for: badge) }
+    var customValue: CustomRecordEnvironment? {
+        if case .custom(let value) = self { return value }
+        return nil
+    }
+
+    var badge: String {
+        switch self { case .production: return "PROD"; case .staging: return "STG"; case .development: return "DEV"; case .lab: return "LAB"; case .custom(let value): return value.badge }
+    }
+    var title: String {
+        switch self { case .production: return "Продакшен"; case .staging: return "Предпродакшен"; case .development: return "Разработка"; case .lab: return "Лаборатория"; case .custom(let value): return value.title ?? value.badge }
+    }
+    var color: RecordEnvironmentColor {
+        switch self { case .production: return .red; case .staging: return .orange; case .development: return .blue; case .lab: return .purple; case .custom(let value): return value.color }
+    }
+
+    private enum Builtin: String, Codable { case production, staging, development, lab }
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let value = try? container.decode(Builtin.self) {
+            switch value { case .production: self = .production; case .staging: self = .staging; case .development: self = .development; case .lab: self = .lab }
+        } else {
+            self = .custom(try container.decode(CustomRecordEnvironment.self))
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .production: try container.encode(Builtin.production)
+        case .staging: try container.encode(Builtin.staging)
+        case .development: try container.encode(Builtin.development)
+        case .lab: try container.encode(Builtin.lab)
+        case .custom(let value): try container.encode(value)
+        }
+    }
+}
+
+// An absent setting inherits. An explicit setting with no label suppresses the ancestor's label.
+struct RecordEnvironmentSetting: Codable, Hashable {
+    let label: RecordEnvironment?
+    init(label: RecordEnvironment?) { self.label = label }
+
+    // Older readers ignore the new field and can still open the rest of the record or folder.
+    private enum CodingKeys: String, CodingKey { case label, custom }
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        if fields.contains(.custom) {
+            label = .custom(try fields.decode(CustomRecordEnvironment.self, forKey: .custom))
+        } else {
+            label = try fields.decodeIfPresent(RecordEnvironment.self, forKey: .label)
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        if let custom = label?.customValue { try fields.encode(custom, forKey: .custom) }
+        else { try fields.encodeIfPresent(label, forKey: .label) }
+    }
+}
+
 struct ConnectionAppearance: Codable, Equatable {
     var name = ""
     var logo: Data?
@@ -55,8 +182,10 @@ struct ConnectionAppearance: Codable, Equatable {
     var reminders: [RecordReminder]? = nil
     var reminderAppearance: RecordReminderAppearance? = nil
     var note: String? = nil
+    var environment: RecordEnvironmentSetting? = nil
+    var folderStyle: Self { Self(logo: logo, environment: environment) }
     var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var isEmpty: Bool { trimmedName.isEmpty && logo == nil && addresses == nil && checkCertificate != true && (actionTiles?.isEmpty != false) && pinnedFields == nil && (reminders?.isEmpty != false) && reminderAppearance == nil && note?.isEmpty != false }
+    var isEmpty: Bool { trimmedName.isEmpty && logo == nil && addresses == nil && checkCertificate != true && (actionTiles?.isEmpty != false) && pinnedFields == nil && (reminders?.isEmpty != false) && reminderAppearance == nil && note?.isEmpty != false && environment == nil }
     func title(fallback: String) -> String { trimmedName.isEmpty ? fallback : trimmedName }
     var validation: String? {
         if let note, note.utf8.count > 16384 || note.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) && $0 != "\n" && $0 != "\r" && $0 != "\t" }) { return "Заметка должна быть текстом до 16 КБ без управляющих символов." }

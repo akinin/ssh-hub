@@ -117,6 +117,7 @@ import ConsoleSupport
     @Published var creatingFolder = false
     @Published var folderParent = ""
     @Published var appearances: [String: ConnectionAppearance] = [:]
+    @Published var customRecordEnvironments: [RecordEnvironment] = []
     @Published var stylingAlias: SSHAlias?
     @Published var groupFilter = "all"
     @Published var groupingAlias: SSHAlias?
@@ -225,11 +226,18 @@ import ConsoleSupport
     }
     func group(_ entry: SSHAlias) -> String { groups[entry.favoriteID] ?? "" }
     var groupNames: [String] { Set(profileEntries.map { ConnectionTree.normalized(group($0)) }.filter { !$0.isEmpty } + folders).sorted { $0.localizedStandardCompare($1) == .orderedAscending } }
+    func recordEnvironment(_ entry: SSHAlias) -> RecordEnvironment? {
+        guard !entry.isQuickConnection else { return nil }
+        return RecordEnvironment.resolved(appearances[entry.favoriteID]?.environment, inFolder: group(entry), styles: folderAppearances)
+    }
+    func folderEnvironment(_ path: String) -> RecordEnvironment? {
+        RecordEnvironment.resolved(inFolder: path, styles: folderAppearances)
+    }
     func folderAppearance(_ path: String) -> ConnectionAppearance { folderAppearances[ConnectionTree.normalized(path)] ?? ConnectionAppearance() }
     func setFolderAppearance(_ value: ConnectionAppearance, path: String) {
         guard value.validation == nil else { return }
         let previous = profiles
-        folderAppearances = ConnectionAppearance.setting(ConnectionAppearance(logo: value.logo), for: ConnectionTree.normalized(path), in: folderAppearances)
+        folderAppearances = ConnectionAppearance.setting(value.folderStyle, for: ConnectionTree.normalized(path), in: folderAppearances)
         guard profiles.valid else { profiles = previous; error = "Значки папок превышают допустимый размер настроек профилей."; return }
         persistProfiles()
     }
@@ -240,7 +248,7 @@ import ConsoleSupport
         guard folders.count < 1000 else { error = "В профиле можно создать до 1000 папок."; return false }
         let previous = profiles
         folders = Array(Set(folders + [path])).sorted()
-        folderAppearances = ConnectionAppearance.setting(ConnectionAppearance(logo: appearance.logo), for: path, in: folderAppearances)
+        folderAppearances = ConnectionAppearance.setting(appearance.folderStyle, for: path, in: folderAppearances)
         guard profiles.valid else { profiles = previous; error = "Значки папок превышают допустимый размер настроек профилей."; return false }
         persistProfiles(); folderParent = ""; return true
     }
@@ -470,7 +478,7 @@ import ConsoleSupport
                 guard let entry = aliases.first(where: { $0.favoriteID == session.entry.favoriteID }) else { continue }
                 let gateway = aliases.first { $0.favoriteID == entry.transport?.tunnel?.sshID && $0.canSSH }
                 let changedGateway = session.gateway?.options.map { $0.key + "=" + $0.value } != gateway?.options.map { $0.key + "=" + $0.value }
-                if !session.matches(entry) || changedGateway {
+                if !session.matches(entry) || changedGateway || session.gateway?.transport?.wireGuardID != gateway?.transport?.wireGuardID {
                     session.stop()
                     let replacement = ConnectionPageSession(entry: entry, config: config.url, restored: true)
                     replacement.gateway = gateway; connectionSessions[id] = replacement
@@ -771,6 +779,7 @@ import ConsoleSupport
         for tab in Array(value.detachedWindows.keys) { value.removeDetached(tab) }
         QuickAccessController.shared.resetDatabase()
         value.aliases = []; value.rawAliases = []; value.localRecords = []; value.pages = []; value.history = []; value.groups = [:]; value.appearances = [:]; value.favorites = []; value.profiles = HubProfiles(); value.selected = nil; value.query = ""; value.notice = nil; value.error = nil
+        value.customRecordEnvironments = []
         value.connectionSessions = [:]; value.logModels = [:]; value.inventoryModels = [:]; value.winboxModels = [:]; value.topologyModels = [:]
         value.documentation.clearForDatabaseLock(); value.savedCommands.clearForDatabaseLock()
         for window in NSApp.windows where window.sheetParent != nil { if let parent = window.sheetParent { parent.endSheet(window, returnCode: .cancel) } }
@@ -1619,6 +1628,7 @@ struct CreateAliasView: View {
                         Menu { Button("Без папки") { group = "" }; ForEach(store.groupNames, id: \.self) { path in Button(path) { group = path } } } label: { Image(systemName: "folder") }.menuStyle(.borderlessButton).frame(width: 28)
                     }
                 }
+                EnvironmentPicker(setting: $appearance.environment, inherited: store.folderEnvironment(group))
                 RecordNoteFields(appearance: $appearance)
             case .connection:
                 connectionFields

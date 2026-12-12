@@ -208,7 +208,8 @@ struct ConnectionTreeView: NSViewRepresentable {
             presentation.append(HubPreferences.shared.data(forKey: RecordRowBadgeSettings.key)?.base64EncodedString() ?? "")
             func describe(_ nodes: [ConnectionTreeNode]) {
                 for node in nodes {
-                    presentation += [node.id, node.title]
+                    let label = environment(for: node)
+                    presentation += [node.id, node.title, label?.badge ?? "", label?.title ?? "", label?.color.rawValue ?? ""]
                     if let entry = node.entry {
                         presentation += [String(describing: store.appearance(entry).reminderAppearance), RecordReminderNotice.collect(store.appearance(entry).reminders).map(\.text).joined(separator: "\n")]
                         presentation += [store.featureTags[entry.favoriteID, default: []].map(\.rawValue).joined(separator: ","), entry.host, entry.user, entry.port, entry.authentication.rawValue, entry.recordKind?.rawValue ?? "ssh", entry.options.map(\.id).joined(separator: "\n"), store.appearance(entry).logo?.base64EncodedString() ?? "", String(store.availability.selected.contains(entry.favoriteID))]
@@ -244,6 +245,10 @@ struct ConnectionTreeView: NSViewRepresentable {
                 outline.tableColumns.first?.width = max(1, scroll.contentSize.width)
                 scroll.needsLayout = true
             }
+        }
+        private func environment(for node: ConnectionTreeNode) -> RecordEnvironment? {
+            if let entry = node.entry { return store.recordEnvironment(entry) }
+            return store.folderEnvironment(String(node.id.dropFirst("folder:".count)))
         }
         private func ahsPassBadge(for entry: SSHAlias) -> String? {
             guard let document = store.sharedCredentials?.document else { return nil }
@@ -413,6 +418,19 @@ struct ConnectionTreeView: NSViewRepresentable {
                 rowBadges[.certificate] = status
             }
             let settings = RecordRowBadgeSettings.decode(HubPreferences.shared.data(forKey: RecordRowBadgeSettings.key))
+            if let environment = environment(for: item.node) {
+                let badge = NSTextField(labelWithString: environment.badge)
+                badge.font = .monospacedSystemFont(ofSize: 10, weight: .semibold)
+                badge.textColor = environment.badgeColor; badge.alignment = .center
+                badge.wantsLayer = true; badge.layer?.cornerRadius = 3; badge.layer?.masksToBounds = true
+                badge.drawsBackground = true; badge.backgroundColor = environment.badgeColor.withAlphaComponent(0.13)
+                badge.toolTip = environment.badgeDescription; badge.setAccessibilityLabel(environment.badgeDescription)
+                badge.translatesAutoresizingMaskIntoConstraints = false
+                badge.lineBreakMode = .byTruncatingTail
+                badge.widthAnchor.constraint(equalToConstant: environment.badgeTextWidth + 8).isActive = true
+                rowBadges[.environment] = badge
+                cell.toolTip = [cell.toolTip, environment.badgeDescription].compactMap { $0 }.joined(separator: "\n")
+            }
             if let entry = item.node.entry, let status = ahsPassBadge(for: entry) {
                 let badge = NSTextField(labelWithString: "AHS Pass")
                 badge.font = .systemFont(ofSize: 9, weight: .semibold)
@@ -578,13 +596,17 @@ struct CreateFolderView: View {
     @State private var name = ""
     @State private var appearance = ConnectionAppearance()
     private var path: String { [store.folderParent, name].filter { !$0.isEmpty }.joined(separator: "/") }
+    private var inheritedEnvironment: RecordEnvironment? {
+        let parent = ConnectionTree.components(name).isEmpty ? store.folderParent : ConnectionTree.components(path).dropLast().joined(separator: "/")
+        return store.folderEnvironment(parent)
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Label("Новая папка", systemImage: "folder.badge.plus").font(.title2).bold()
             if !store.folderParent.isEmpty { Text("В папке: " + store.folderParent).foregroundStyle(.secondary) }
             TextField("Название", text: $name).textFieldStyle(.roundedBorder)
             Text("Для вложенных папок используй /, например Дом/Серверы.").font(.caption).foregroundStyle(.secondary)
-            FolderAppearanceFields(appearance: $appearance)
+            FolderAppearanceFields(appearance: $appearance, inherited: inheritedEnvironment)
             HStack { Spacer(); Button("Отмена", role: .cancel) { dismiss() }; Button("Создать") {
                 if store.addFolder(path, appearance: appearance) { dismiss() }
             }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!ConnectionTree.validPath(path) || name.trimmingCharacters(in: .whitespaces).isEmpty) }

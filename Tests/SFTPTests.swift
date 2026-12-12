@@ -116,6 +116,16 @@ import Darwin
             do { _ = try client.connect(config: URL(fileURLWithPath: args[2]), alias: args[3]); fatalError("Unsafe connection accepted") }
             catch { print("PASS: SSH rejected: " + error.localizedDescription) }; return
         }
+        let testConfig = URL(fileURLWithPath: "/private/tmp/fixture/config")
+        let direct = "ssh://fixture@[::1]:2201"
+        check(SFTPConnection.validTarget(direct), "IPv6 quick connection target")
+        check(SFTPConnection.validTarget("ssh://fixture@127.0.0.1:22"), "IPv4 quick connection target")
+        check(Array(SFTPConnection.arguments(config: testConfig, alias: direct).suffix(8)) ==
+            ["-l", "fixture", "-p", "2201", "-s", "--", "::1", "sftp"], "quick connection preserves host, user and port")
+        for target in ["-flag", "alias\n", "ssh://fixture:password@host:22", "ssh://fixture@host:0", "ssh://fixture@host:65536",
+                       "ssh://fixture@-host:22", "ssh://fixture@host:22/path", "ssh://fixture@host:22\n"] {
+            check(!SFTPConnection.validTarget(target), "reject malformed SFTP target")
+        }
         var packet = SFTPPacket(); packet.byte(104); packet.u32(0xabcdef01); packet.u64(UInt64.max); packet.string("имя\n' ; $()")
         check(try packet.readByte() == 104, "byte codec")
         check(try packet.read32() == 0xabcdef01, "uint32 codec")
@@ -142,6 +152,16 @@ import Darwin
         try exercise(client, remote: remote.path, local: local)
         client.close()
         rejects("disconnect") { _ = try client.list(remote.path) }
+        // Simulate an idle peer going away, without a list/transfer to discover the closed pipe.
+        let idleServer = root.appendingPathComponent("idle-server"), pidFile = root.appendingPathComponent("peer.pid")
+        try Data("#!/bin/sh\necho $$ > \(SSHConfig.shellQuote(pidFile.path))\nexec /usr/libexec/sftp-server -d \(SSHConfig.shellQuote(remote.path))\n".utf8).write(to: idleServer)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: idleServer.path)
+        let idle = SFTPConnection(timeout: 2), exited = DispatchSemaphore(value: 0)
+        defer { idle.dispose() }
+        _ = try idle.connect(config: config, alias: "test", executable: idleServer, onTermination: { exited.signal() })
+        let pid = Int32(try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))!
+        check(pid > 1 && Darwin.kill(pid, SIGTERM) == 0, "terminate only the idle fixture")
+        check(exited.wait(timeout: .now() + 3) == .success && !idle.isConnected, "idle SFTP exit reported without a file operation")
         // A silent subsystem must time out and dispose its process.
         let silent = root.appendingPathComponent("silent")
         try Data("#!/bin/sh\nexec /bin/sleep 10\n".utf8).write(to: silent)

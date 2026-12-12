@@ -287,6 +287,13 @@ final class WireGuardRuntime: @unchecked Sendable {
         let revision = id.uuidString + ":" + profile.digest
         guard entry.wireGuardRevision == nil || entry.wireGuardRevision == revision else { throw ConfigError.message("Профиль WireGuard изменился. Открой запись или план заново.") }
         var result = entry; result.wireGuardRevision = revision
+        // A VNC retry may only reuse the original active forward. Never start a
+        // disconnected VPN or connect to a recycled local port.
+        if !connect, entry.recordKind == .vnc, entry.networkForwardPort != nil {
+            guard let worker = workers[id], worker.running, worker.port == entry.networkProxyPort else {
+                throw ConfigError.message("VPN для VNC отключён. Подключись заново.")
+            }
+        }
         guard connect else { return result }
         guard let helper else { throw ConfigError.message("Не найден встроенный обработчик WireGuard.") }
         let worker = try self.connect(id)

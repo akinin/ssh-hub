@@ -2,6 +2,7 @@
 """Local FTP/FTPS, WebDAV, VNC, Telnet and RDP fixtures. No user servers or data."""
 import base64
 import contextlib
+from functools import partial
 import http.server
 import os
 import pathlib
@@ -15,6 +16,7 @@ import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+import zlib
 
 
 def exact(stream, count, timeout=15):
@@ -162,36 +164,112 @@ def run_checked(args, timeout=60):
     print(result.stdout.decode().strip(), flush=True)
 
 
-def vnc_fixture(listener, errors):
+def vnc_request(connection, width, height, incremental):
+    expected = struct.pack("!BBHHHH", 3, incremental, 0, 0, width, height)
+    assert exact(connection, 10) == expected
+
+
+def vnc_zrle_updates(connection, send):
+    # One stream for the whole RFB connection, including rectangles after DesktopSize.
+    compressor = zlib.compressobj()
+
+    def zrle(x, y, width, height, tiles):
+        compressed = compressor.compress(tiles) + compressor.flush(zlib.Z_SYNC_FLUSH)
+        return struct.pack("!HHHHiI", x, y, width, height, 16, len(compressed)) + compressed
+
+    def update(*rectangles):
+        send(struct.pack("!BBH", 0, 0, len(rectangles)) + b"".join(rectangles))
+
+    a, b = bytes([3, 2, 1]), bytes([6, 5, 4])
+    c, d = bytes([9, 8, 7]), bytes([12, 11, 10])
+    left, right = b"\x00" + a + c, b"\x00" + b + d
+    update(zrle(0, 0, 1, 2, left), zrle(1, 0, 1, 2, right))
+    vnc_request(connection, 2, 2, incremental=True)
+
+    copy = struct.pack("!HHHHiHH", 0, 0, 1, 1, 1, 1, 1)
+    raw = struct.pack("!HHHHi", 1, 0, 1, 1, 0) + bytes([255, 128, 64, 0])
+    update(copy, raw, zrle(1, 1, 1, 1, b"\x01" + a))
+    vnc_request(connection, 2, 2, incremental=True)
+
+    update(struct.pack("!HHHHi", 0, 0, 65, 2, -223))
+    vnc_request(connection, 65, 2, incremental=False)
+    # Two 64-pixel runs, then a short edge tile repeated from the first update.
+    runs = b"\x80" + a + b"\x3f" + c + b"\x3f"
+    update(zrle(0, 0, 65, 2, runs + right))
+    vnc_request(connection, 65, 2, incremental=True)
+
+    # Full-size synthetic display: a horizontal gradient with 8-row bands.
+    # Feed raw CPIXEL tiles through zlib so both wire and expanded data span many reads.
+    width, height = 1920, 480
+    update(struct.pack("!HHHHi", 0, 0, width, height, -223))
+    vnc_request(connection, width, height, incremental=False)
+    tiles = bytearray()
+    for top in range(0, height, 64):
+        for left in range(0, width, 64):
+            tiles.append(0)
+            for y in range(top, min(top + 64, height), 8):
+                row = b"".join(struct.pack("<HB", x, y // 8) for x in range(left, left + 64))
+                tiles.extend(row * 8)
+    rectangle = zrle(0, 0, width, height, tiles)
+    update(rectangle)
+    vnc_request(connection, width, height, incremental=True)
+    print(f"Synthetic {width}x{height} payload: ZRLE {len(rectangle) - 12} bytes, Raw {width * height * 4} bytes")
+
+
+def vnc_clipboard(connection, text, reply):
+    connection.sendall(struct.pack("!B3xI", 3, len(text)) + text)
+    assert exact(connection, 8) == struct.pack("!B3xI", 6, len(reply))
+    assert exact(connection, len(reply)) == reply
+
+
+def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False):
     try:
         from cryptography.hazmat.primitives.ciphers import Cipher, modes
         from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
         with listener.accept()[0] as connection:
-            connection.sendall(b"RFB 003.008\n")
+            sent = 0
+
+            def send(payload):
+                nonlocal sent
+                connection.sendall(payload)
+                sent += len(payload)
+
+            send(b"RFB 003.008\n")
             assert exact(connection, 12) == b"RFB 003.008\n"
-            connection.sendall(b"\1\2")
+            send(b"\1\2")
             assert exact(connection, 1) == b"\2"
             challenge = bytes(range(16))
-            connection.sendall(challenge)
+            send(challenge)
             key = bytes(int(f"{b:08b}"[::-1], 2) for b in b"fixture-"[:8])
             cipher = Cipher(TripleDES(key * 3), modes.ECB()).encryptor()
             assert exact(connection, 16) == cipher.update(challenge) + cipher.finalize()
-            connection.sendall(b"\0" * 4)
+            send(b"\0" * 4)
             assert exact(connection, 1) == b"\1"
             pixel_format = bytes([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
-            connection.sendall(struct.pack("!HH", 2, 2) + pixel_format + struct.pack("!I", 7) + b"fixture")
-            assert exact(connection, 20)[0] == 0
-            encoding = exact(connection, 4)
-            assert encoding[0] == 2
-            exact(connection, struct.unpack("!H", encoding[2:])[0] * 4)
-            assert exact(connection, 10)[0] == 3
+            send(struct.pack("!HH", 2, 2) + pixel_format + struct.pack("!I", 7) + b"fixture")
+            assert exact(connection, 20) == b"\0" * 4 + pixel_format
+            assert exact(connection, 4) == struct.pack("!BBH", 2, 0, 4)
+            assert struct.unpack("!4i", exact(connection, 16)) == (16, 1, 0, -223)
+            vnc_request(connection, 2, 2, incremental=False)
+            if oversized_clipboard:
+                # Reject the length before attempting to read any payload.
+                connection.sendall(struct.pack("!B3xI", 3, 1_000_001))
+                return
+            if zrle:
+                # Only framebuffer requests are legal until the client exits view-only mode.
+                vnc_zrle_updates(connection, send)
+                # Report the exact RFB byte count, including compressed payloads and handshake.
+                vnc_clipboard(connection, f"Принято байт\n{sent}".encode(), "Ответ\nс Mac".encode())
+                vnc_clipboard(connection, b"Caf\xe9", "Проверка".encode())
+                return
             pixels = bytes([3, 2, 1, 0, 6, 5, 4, 0, 9, 8, 7, 0, 12, 11, 10, 0])
             connection.sendall(b"\0\0\0\1" + struct.pack("!HHHHi", 0, 0, 2, 2, 0) + pixels)
-            pointer, keys = False, 0
-            while not pointer or keys < 2:
+            pointer, keys, requested = False, 0, False
+            while not pointer or keys < 2 or not requested:
                 kind = exact(connection, 1)[0]
                 if kind == 3:
-                    exact(connection, 9)
+                    assert exact(connection, 9) == struct.pack("!BHHHH", 1, 0, 0, 2, 2)
+                    requested = True
                 elif kind == 5:
                     payload = exact(connection, 5)
                     assert payload == b"\1\0\1\0\1"
@@ -202,6 +280,7 @@ def vnc_fixture(listener, errors):
                     keys += 1
                 else:
                     raise AssertionError("unexpected VNC input")
+            vnc_clipboard(connection, "Café\nété".encode("latin-1"), "Résumé\nmañana".encode("latin-1"))
     except Exception as error:
         errors.append(error)
 
@@ -290,7 +369,29 @@ def rdp_case(helper, fixture, certificate, key, root, approve, nla=False, wrong_
                     process.wait()
 
 
+def run_loopback(checks, mode, fixture, *args):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(15)
+        errors = []
+        worker = threading.Thread(target=fixture, args=(listener, errors), daemon=True)
+        worker.start()
+        run_checked([checks, mode, str(listener.getsockname()[1]), *args])
+        worker.join(timeout=5)
+        assert not worker.is_alive() and not errors, errors
+
+
+def run_vnc_tests(checks):
+    run_loopback(checks, "--vnc", vnc_fixture)
+    run_loopback(checks, "--vnc-zrle", partial(vnc_fixture, zrle=True))
+    run_loopback(checks, "--vnc-oversized-clipboard", partial(vnc_fixture, oversized_clipboard=True))
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--vnc-only":
+        run_vnc_tests(sys.argv[2])
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "--ftp-child":
         ftp_child(sys.argv[2], *sys.argv[3:])
         return
@@ -321,17 +422,8 @@ def main():
         finally:
             server.shutdown()
             server.server_close()
-        for mode, function in [("--vnc", vnc_fixture), ("--telnet", telnet_fixture)]:
-            with socket.socket() as listener:
-                listener.bind(("127.0.0.1", 0))
-                listener.listen(1)
-                listener.settimeout(15)
-                errors = []
-                worker = threading.Thread(target=function, args=(listener, errors), daemon=True)
-                worker.start()
-                run_checked([checks, mode, str(listener.getsockname()[1])] + ([str(pathlib.Path(rdp).with_name("SSHTelnet"))] if mode == "--telnet" else []))
-                worker.join(timeout=5)
-                assert not worker.is_alive() and not errors, errors
+        run_vnc_tests(checks)
+        run_loopback(checks, "--telnet", telnet_fixture, str(pathlib.Path(rdp).with_name("SSHTelnet")))
         rdp_case(rdp, fixture, certificate, key, root / "rdp-reject", False)
         rdp_case(rdp, fixture, certificate, key, root / "rdp-accept", True)
         rdp_case(rdp, fixture, certificate, key, root / "rdp-nla", True, nla=True)

@@ -127,15 +127,32 @@ final class SFTPConnection: @unchecked Sendable {
         if let directory { try? FileManager.default.removeItem(at: directory) }; directory = nil
     }
     static func arguments(config: URL, alias: String) -> [String] {
-        ["-T", "-F", config.path, "-o", "ClearAllForwardings=yes", "-o", "StdinNull=no", "-s", "--", alias, "sftp"]
+        let flags = ["-T", "-F", config.path, "-o", "ClearAllForwardings=yes", "-o", "StdinNull=no"]
+        if let target = directTarget(alias) {
+            return flags + ["-l", target.user, "-p", String(target.port), "-s", "--", target.host, "sftp"]
+        }
+        return flags + ["-s", "--", alias, "sftp"]
     }
-    func connect(config: URL, alias: String, loginEnvironment: [String: String] = [:], executable: URL = URL(fileURLWithPath: "/usr/bin/ssh")) throws -> String {
-        guard SSHConfig.matches(alias, "^[A-Za-z0-9_][A-Za-z0-9_.-]*$") else { throw SFTPError.message("Для SFTP нужно обычное имя SSH-алиаса.") }
+    static func validTarget(_ target: String) -> Bool {
+        SSHConfig.matches(target, #"^[A-Za-z0-9_][A-Za-z0-9_.-]*\z"#) || directTarget(target) != nil
+    }
+    private static func directTarget(_ target: String) -> (user: String, host: String, port: UInt16)? {
+        let uri = #"^ssh://[A-Za-z0-9_.-]+@(?:[A-Za-z0-9_.%][A-Za-z0-9_.%-]*|\[[A-Za-z0-9_:.%][A-Za-z0-9_:.%-]*\]):[0-9]{1,5}\z"#
+        guard target.utf8.count <= 530, SSHConfig.matches(target, uri),
+              let at = target.firstIndex(of: "@"), let colon = target.lastIndex(of: ":"),
+              let port = UInt16(target[target.index(after: colon)...]), port > 0 else { return nil }
+        let host = target[target.index(after: at)..<colon]
+        return (String(target[target.index(target.startIndex, offsetBy: 6)..<at]),
+                host.hasPrefix("[") ? String(host.dropFirst().dropLast()) : String(host), port)
+    }
+    func connect(config: URL, alias: String, loginEnvironment: [String: String] = [:], executable: URL = URL(fileURLWithPath: "/usr/bin/ssh"), onTermination: (@Sendable () -> Void)? = nil) throws -> String {
+        guard Self.validTarget(alias) else { throw SFTPError.message("Для SFTP укажи обычный SSH-алиас или адрес SSH-подключения.") }
         let folder = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("ssh-sftp-" + UUID().uuidString)
         directory = folder
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let wrapper = try TunnelCommands.temporaryConfig(original: config, directory: folder)
         let task = Process(); task.executableURL = executable; task.arguments = (loginEnvironment.isEmpty ? [] : ["-o", "BatchMode=no"]) + Self.arguments(config: wrapper, alias: alias)
+        if let onTermination { task.terminationHandler = { _ in onTermination() } }
         task.standardInput = input.fileHandleForReading; task.standardOutput = output.fileHandleForWriting; task.standardError = errors.fileHandleForWriting
         var environment = ProcessInfo.processInfo.environment; environment["SSH_ASKPASS_REQUIRE"] = "never"; environment.merge(loginEnvironment) { _, new in new }; task.environment = environment
         // Nonblocking pipes let disconnect and operation deadlines interrupt a stalled server.

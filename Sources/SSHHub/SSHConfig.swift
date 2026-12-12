@@ -378,6 +378,9 @@ struct ConnectionSettings: Codable, Equatable {
     var rdpSharedFolder: String? = nil
     var rdpMonitors: Int? = nil
     var rdpAutoResize: Bool? = nil
+    var vncViewOnly: Bool? = nil
+    var vncAutoReconnect: Bool? = nil
+    var vncClipboardUTF8: Bool? = nil
     var validation: String? {
         guard (320...3840).contains(width), (200...2160).contains(height) else { return "Проверь размер рабочего стола." }
         if wireGuardID != nil && tunnel != nil { return "Выбери WireGuard или SSH-туннель." }

@@ -49,7 +49,8 @@ struct VaultBuiltinSnapshot: Codable {
                 try VaultSSHKeys.validate(value)
                 guard name == "ssh-key/" + value.id else { throw VaultError.message("Неверный идентификатор SSH-ключа.") }
             }
-            if name.hasPrefix("preferences/") { _ = try PropertyListSerialization.propertyList(from: data, format: nil) }
+            if name == RecordEnvironmentCatalog.objectName { _ = try RecordEnvironmentCatalog.decode(data) }
+            else if name.hasPrefix("preferences/") { _ = try PropertyListSerialization.propertyList(from: data, format: nil) }
         }
     }
 }
@@ -475,6 +476,7 @@ struct VaultCollection: Codable, Equatable {
         if let value = try database.get("app/profiles") { let profiles = try JSONDecoder().decode(HubProfiles.self, from: value); guard profiles.valid else { throw VaultError.message("Некорректные профили базы.") }; store.profiles = profiles }
         if let value = try database.get("app/groups") { store.groups = try JSONDecoder().decode([String: String].self, from: value) }
         if let value = try database.get("app/appearances") { store.appearances = try JSONDecoder().decode([String: ConnectionAppearance].self, from: value) }
+        store.customRecordEnvironments = try RecordEnvironmentCatalog.decode(database.get(RecordEnvironmentCatalog.objectName))
         if let value = try database.get("app/favorites") { store.favorites = Set(try JSONDecoder().decode([String].self, from: value)) }
         store.localRecords = try store.localRepository.load()
         if let value = try database.get("sync/endpoint") { endpoint = try JSONDecoder().decode(VaultSyncEndpoint.self, from: value) }
@@ -674,6 +676,7 @@ struct VaultCollection: Codable, Equatable {
         guard let database else { throw VaultError.locked }
         let oldConfig = self.config
         let builtin = try collection.values["builtin"].map { try JSONDecoder().decode(VaultBuiltinSnapshot.self, from: $0) }
+        let syncedEnvironments = try builtin.map { try RecordEnvironmentCatalog.decode($0.objects[RecordEnvironmentCatalog.objectName]) }
         let beforeRecords = store.localRecords, beforeProfiles = store.profiles, beforeAppearances = store.appearances, beforeGroups = store.groups, beforeFavorites = store.favorites
         var records = beforeRecords, profiles = store.profiles
         let payloads = try collection.values.filter { $0.key.hasPrefix("record/") }.values.map { try JSONDecoder().decode(VaultRecordPayload.self, from: $0) }
@@ -767,6 +770,7 @@ struct VaultCollection: Codable, Equatable {
             try store.localRepository.write(records, expected: config == oldConfig ? beforeRecords : store.localRepository.load())
             try database.set("app/profiles", VaultCollection.encode(profiles)); try database.set("app/groups", VaultCollection.encode(store.groups)); try database.set("app/appearances", VaultCollection.encode(store.appearances)); try database.set("app/favorites", VaultCollection.encode(store.favorites.sorted()))
         } } catch { self.config = oldConfig; store.config = SSHConfig(url: oldConfig); store.profiles = beforeProfiles; store.appearances = beforeAppearances; store.groups = beforeGroups; store.favorites = beforeFavorites; throw error }
+        if let syncedEnvironments { store.customRecordEnvironments = syncedEnvironments }
         store.profiles = profiles; store.stopOperations(clear: true); TemplateLibrary.shared.reload(); CommandLibrary.shared.reload(); SessionJournal.shared.reload(); TunnelManager.shared.reloadForDatabase(); store.scanner.reloadTemplates(); store.reload(); _ = store.credentialVault()
         NotificationCenter.default.post(name: RecordTOTPStore.changed, object: nil)
     }

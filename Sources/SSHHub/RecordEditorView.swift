@@ -437,6 +437,7 @@ struct RecordEditorView: View {
                         Menu { Button("Без папки") { group = "" }; ForEach(store.groupNames, id: \.self) { name in Button(name) { group = name } } } label: { Image(systemName: "folder") }.menuStyle(.borderlessButton).frame(width: 28)
                     }
                 }
+                EnvironmentPicker(setting: $appearance.environment, inherited: store.folderEnvironment(group))
                 RecordNoteFields(appearance: $appearance)
             case .connection:
                 if kind == .ssh || kind.hasPassword || kind.isWeb { credentialFields }
@@ -576,7 +577,13 @@ struct RecordEditorView: View {
             HStack { Text(settings.wrappedValue.rdpSharedFolder ?? "Общая папка Mac не выбрана").font(.caption).lineLimit(2); Spacer(); Button("Выбрать папку…") { let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.message = "Выбранная папка станет доступна Windows на чтение и запись как \\\\tsclient\\HubFiles. Для обмена файлами выбери отдельную папку."; if panel.runModal() == .OK { settings.wrappedValue.rdpSharedFolder = panel.url?.path } }; if settings.wrappedValue.rdpSharedFolder != nil { Button("Убрать") { settings.wrappedValue.rdpSharedFolder = nil } } }
             Text("Мониторы расположены рядом; во вкладке можно просматривать каждый экран или все вместе. Изменение разрешения требует поддержки сервером Display Control. Общая папка доступна в Windows как сетевой диск HubFiles.").font(.caption).foregroundStyle(.secondary)
         }
-        if kind == .vnc { Text("Для macOS включи доступ VNC с паролем в настройках общего экрана. Поддерживается стандартная VNC-аутентификация; учётная запись Apple Remote Desktop не используется.").font(.caption).foregroundStyle(.secondary) }
+        if kind == .vnc {
+            Toggle("Только просмотр при подключении", isOn: Binding(get: { settings.wrappedValue.vncViewOnly == true }, set: { settings.wrappedValue.vncViewOnly = $0 }))
+            Toggle("Восстанавливать соединение при обрыве", isOn: Binding(get: { settings.wrappedValue.vncAutoReconnect != false }, set: { settings.wrappedValue.vncAutoReconnect = $0 }))
+            Toggle("Буфер обмена в UTF-8", isOn: Binding(get: { settings.wrappedValue.vncClipboardUTF8 == true }, set: { settings.wrappedValue.vncClipboardUTF8 = $0 }))
+            Text("Для кириллицы включи UTF-8, если сервер его поддерживает. По умолчанию используется Latin-1. Текст передаётся по команде в панели VNC.").font(.caption).foregroundStyle(.secondary)
+            Text("Для macOS включи доступ VNC с паролем в настройках общего экрана. Поддерживается стандартная VNC-аутентификация.").font(.caption).foregroundStyle(.secondary)
+        }
         if kind == .ftp || kind == .ftps { TextField("Начальная папка", text: settings.path).textFieldStyle(.roundedBorder) }
         if kind == .ftps { Toggle("Неявный TLS (обычно порт 990)", isOn: settings.ftpsImplicit).onChange(of: settings.wrappedValue.ftpsImplicit) { _, enabled in if record.port == "21" || record.port == "990" { record.port = enabled ? "990" : "21" } } }
         if kind == .ftps || kind == .webdav {

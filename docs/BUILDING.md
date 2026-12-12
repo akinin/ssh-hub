@@ -52,6 +52,14 @@ swiftc -parse-as-library -swift-version 5 Sources/SSHHub/ApplicationDefaults.swi
 /private/tmp/ssh-hub-defaults-tests
 ```
 
+Для проверки декодера VNC и сохранения снимков запусти `swift test --disable-sandbox --filter VNC`. Для проверки самого соединения нужны Python 3 с пакетом `cryptography` и исполняемый файл `remote-protocol-tests`, который создаёт `Scripts/build.sh`. Укажи каталог своей сборки вместо `build`, если он отличается.
+
+```sh
+python3 Tests/RemoteIntegrationTests.py --vnc-only build/remote-protocol-tests
+```
+
+Тесты VNC используют временные серверы на `127.0.0.1`. Проверяются соединение только с Raw, чередование ZRLE, CopyRect и Raw, изменение разрешения, статистика, передача текста в обе стороны, отказ от слишком большого сообщения и режим просмотра. Клиент сверяет каждый кадр с ожидаемыми пикселями. Swift-тест переподключения принудительно обрывает связь и проверяет восстановление сеанса и отмену при ручной остановке.
+
 Проверка локального MCP на временной базе и собственном loopback-сервере:
 
 ```sh

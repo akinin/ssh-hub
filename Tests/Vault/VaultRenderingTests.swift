@@ -29,6 +29,48 @@ private struct RenderingAccess: AppAccessStorage {
 }
 
 final class VaultRenderingTests: XCTestCase {
+    @MainActor func testConsoleReconnectKeepsRenderedOutputInItsReplacement() throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-hub-console-reconnect-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer {
+            PortableSecretBridge.install(read: nil, write: nil)
+            HubPaths.testingRoot = nil
+            SessionJournal.shared.clearForDatabaseLock()
+            try? FileManager.default.removeItem(at: root)
+        }
+        HubPaths.testingRoot = root
+        let config = root.appendingPathComponent("config")
+        let vault = VaultWorkspace(config: config, file: root.appendingPathComponent("vault.sqlite3"))
+        vault.installBridge()
+        try vault.createEmpty(password: "fixture-console-reconnect-password")
+        defer { vault.lock() }
+
+        // A serial entry without settings creates a terminal view without spawning a process.
+        let entry = SSHAlias(name: "fixture", source: config, line: 0, recordKind: .serial)
+        let consoles = ConsoleStore()
+        consoles.connect(entry, title: "Тестовая консоль", config: config)
+        let original = try XCTUnwrap(consoles.active)
+        original.zoom = 1.4
+        let oldView = original.terminal()
+        for line in 0..<90 { oldView.feed(text: "\u{1B}[32mСтарая строка \(line)\u{1B}[0m\r\n") }
+
+        consoles.reconnect(original, entry: entry)
+        let replacement = try XCTUnwrap(consoles.active)
+        XCTAssertNotEqual(replacement.id, original.id)
+        XCTAssertEqual(replacement.title, original.title)
+        XCTAssertEqual(replacement.zoom, original.zoom)
+        XCTAssertEqual(consoles.sessions.count, 1)
+        let newView = replacement.terminal()
+        XCTAssertFalse(newView === oldView)
+        newView.feed(text: "Новый вывод")
+        let output = String(decoding: newView.getTerminal().getBufferAsData(kind: .normal), as: UTF8.self)
+        XCTAssertTrue(output.contains("Старая строка 0"))
+        XCTAssertTrue(output.contains("Старая строка 89\n\n── Переподключение · новый сеанс ──\nНовый вывод"))
+        XCTAssertFalse(output.contains("\u{1B}"))
+        XCTAssertFalse(newView.process.running)
+    }
+
     @MainActor func testPastePreviewLoadsIconFromItsBundle() throws {
         _ = NSApplication.shared
         let bundleURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".bundle")
@@ -81,7 +123,7 @@ final class VaultRenderingTests: XCTestCase {
         session.start()
         let store = try XCTUnwrap(session.store)
         XCTAssertTrue(store.addFolder("Before"))
-        XCTAssertTrue(store.addFolder("Target"))
+        XCTAssertTrue(store.addFolder("Target", appearance: .init(environment: .init(label: .production))))
         for name in ["First", "Second"] {
             var record = LocalConnectionRecord()
             record.host = "127.0.0.1"
@@ -119,6 +161,14 @@ final class VaultRenderingTests: XCTestCase {
         XCTAssertEqual(outline.numberOfSelectedRows, 2)
         XCTAssertEqual(store.sidebarOrder["Target"], store.profileEntries.map(\.favoriteID))
         XCTAssertEqual(Set(store.profileEntries.map(store.group)), ["Target"])
+        // Moving the rows updates their visible environment without reopening the tree.
+        let movedFolder = coordinator.outlineView(outline, child: 1, ofItem: nil)
+        let movedChild = coordinator.outlineView(outline, child: 0, ofItem: movedFolder)
+        for node in [movedFolder, movedChild] {
+            let cell = try XCTUnwrap(coordinator.outlineView(outline, viewFor: column, item: node))
+            let row = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSStackView }.first)
+            XCTAssertTrue(row.views.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "PROD" })
+        }
         model.lock()
     }
 
@@ -134,6 +184,13 @@ final class VaultRenderingTests: XCTestCase {
             let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             window.appearance = NSAppearance(named: .darkAqua)
             window.contentView = view; view.layoutSubtreeIfNeeded()
+            if name.hasPrefix("console-files") {
+                func splitters(in view: NSView) -> [WorkspaceDividerView] {
+                    if let divider = view as? WorkspaceDividerView { return [divider] }
+                    return view.subviews.flatMap(splitters(in:))
+                }
+                XCTAssertEqual(splitters(in: view).map(\.columns), [name == "console-files"])
+            }
             if name == "toolbar-editor" {
                 func rows(in view: NSView) -> [Int] {
                     if let table = view as? NSTableView { return [table.numberOfRows] }
@@ -163,10 +220,61 @@ final class VaultRenderingTests: XCTestCase {
         var record = LocalConnectionRecord()
         record.title = "Тестовый сервер"
         record.host = "127.0.0.1"
+        record.user = "fixture"
+        record.port = "2222"
+        record.extraOptions = [SSHOption(key: "ProxyCommand", value: "/usr/bin/false")]
+        let label = try RecordEnvironment.makeCustom(badge: "ДЦ-2", title: "Запасная площадка и оборудование второго дата-центра", color: .teal)
+        try store.createRecordEnvironment(label)
+        try render("environment-create", CreateEnvironmentView { _ in }.environmentObject(store)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .windowBackgroundColor)), width: 432, height: 360)
+        XCTAssertTrue(store.addFolder("Серверы", appearance: .init(environment: .init(label: label))))
         try store.commitRecord(record, expected: [], appearance: .init(), group: "Серверы", ssh: nil, template: nil)
         store.selected = store.profileEntries.first?.id
         try render("compact-selection", ConnectionTreeView().environmentObject(store)
             .background(Color(nsColor: .windowBackgroundColor)), width: 360, height: 160)
+
+        let consoleConfig = root.appendingPathComponent("console-config")
+        try Data("Host *\n    ProxyCommand /usr/bin/false\n".utf8).write(to: consoleConfig)
+        var consoleEntry = try XCTUnwrap(store.profileEntries.first)
+        consoleEntry.connectionFile = consoleConfig
+        XCTAssertEqual(store.recordEnvironment(consoleEntry), label)
+        let console = ConsoleSession(entry: consoleEntry, title: "Тестовая консоль", config: consoleConfig)
+        defer { console.disconnect() }
+        let consoleView = console.terminal()
+        consoleView.feed(text: "Тестовый вывод\r\n")
+        console.toggleFiles(in: store)
+        let files = try XCTUnwrap(console.files)
+        files.restore(path: nil, localPath: root.path)
+        let localNames = files.localEntries.map(\.id)
+        files.disconnect()
+        XCTAssertFalse(localNames.isEmpty)
+        XCTAssertEqual(files.localEntries.map(\.id), localNames)
+        XCTAssertEqual(files.phase, .disconnected)
+        XCTAssertEqual(files.entry.user, "fixture")
+        XCTAssertEqual(files.entry.port, "2222")
+        try render("console-files", ConsolePane(session: console).environmentObject(store), width: 880, height: 660)
+        try render("console-files-compact", ConsolePane(session: console).environmentObject(store), width: 420, height: 590)
+        let desktop = DesktopSession(entry: SSHAlias(name: "VNC fixture", source: root, line: 1, recordKind: .vnc), config: root)
+        let screen = try XCTUnwrap(CGContext(data: nil, width: 1920, height: 480, bitsPerComponent: 8, bytesPerRow: 0,
+                                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue))
+        screen.setFillColor(red: 0.1, green: 0.22, blue: 0.37, alpha: 1)
+        screen.fill(CGRect(x: 0, y: 0, width: 1920, height: 480))
+        desktop.image = screen.makeImage()
+        desktop.status = "VNC · 1920 × 480"
+        desktop.connected = true
+        desktop.telemetry.record(VNCStatistics(encoding: "ZRLE", framesPerSecond: 15, bytesPerSecond: 20_000, receivedBytes: 120_000))
+        try render("vnc", DesktopPageView(session: desktop).background(Color(nsColor: .windowBackgroundColor)), width: 920, height: 320)
+        desktop.setViewOnly(true)
+        try render("vnc-compact", DesktopPageView(session: desktop).background(Color(nsColor: .windowBackgroundColor)), width: 420, height: 240)
+        desktop.stop()
+        console.toggleFiles(in: store)
+        XCTAssertFalse(console.showingFiles)
+        XCTAssertTrue(console.files === files)
+        XCTAssertTrue(console.view === consoleView)
+        console.disconnect()
+        XCTAssertNil(console.files)
+
         model.endpoint.enabled = true
         try model.renameDatabase("Рабочая база")
         try render("login", Form { VaultAccessSettingsView(model: model); VaultSettingsView(model: model) }.formStyle(.grouped).environmentObject(store))

@@ -45,8 +45,19 @@ import Network
         stream = entry.recordKind?.isStream == true ? StreamSession(entry: entry, config: config) : nil
         desktop?.onRequestStart = { [weak self] in self?.start() }
         desktop?.onRequestStop = { [weak self] in self?.stop() }
+        desktop?.restoreVNCTunnel = { [weak self] in
+            guard let self, let gateway = self.gateway, !Task.isCancelled else { throw CancellationError() }
+            // A manual VPN disconnect must not start a new VPN in the background.
+            guard gateway.transport?.wireGuardID == nil else {
+                throw ConfigError.message("Проверь VPN шлюза и подключись заново.")
+            }
+            return try await self.tunnel.start(entry: self.entry, gateway: gateway, config: self.config)
+        }
         web?.onRequestStart = { [weak self] in self?.start() }
-        tunnel.onFailure = { [weak self] error in self?.desktop?.stop(); self?.web?.stop(); self?.web?.started = false; self?.web?.error = error; self?.desktop?.status = error }
+        tunnel.onFailure = { [weak self] error in
+            self?.desktop?.tunnelDidClose(error)
+            self?.web?.stop(); self?.web?.started = false; self?.web?.error = error
+        }
         if !restored && entry.transport?.tunnel == nil { start() }
     }
     func start() {
@@ -60,7 +71,10 @@ import Network
                 let port = try await self.tunnel.start(entry: self.entry, gateway: gateway, config: self.config)
                 guard !Task.isCancelled, self.generation == token else { return }
                 self.desktop?.tunnelPort = port; self.web?.configureProxy(port); self.launch()
-            } catch is CancellationError {} catch { self.web?.error = error.localizedDescription; self.desktop?.status = error.localizedDescription }
+            } catch is CancellationError {} catch {
+                guard self.generation == token, !Task.isCancelled else { return }
+                self.web?.error = error.localizedDescription; self.desktop?.status = error.localizedDescription
+            }
         }
     }
     private func launch() { if web?.started == false { web?.start() }; if files?.connected == false { files?.connect() }; desktop?.start(); stream?.start() }

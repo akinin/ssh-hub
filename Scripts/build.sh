@@ -20,7 +20,7 @@ fi
 export SDKROOT="$sdk_dir"
 export CLANG_MODULE_CACHE_PATH="$build_dir/module-cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$build_dir/module-cache"
-swift test --scratch-path "$build_dir/vault-tests" --cache-path "$build_dir/swiftpm-cache" --disable-sandbox --filter 'PortableVaultTests|MandatoryVaultTests|VaultRenderingTests|MCPTests|AHSPassIntegrationTests'
+swift test --scratch-path "$build_dir/vault-tests" --cache-path "$build_dir/swiftpm-cache" --disable-sandbox --filter 'PortableVaultTests|MandatoryVaultTests|VaultRenderingTests|ConsoleFilesPlacementTests|SFTPModelTests|RecordEnvironmentCatalogTests|VNC|MCPTests|AHSPassIntegrationTests'
 swiftc -parse-as-library -swift-version 5 -sdk "$sdk_dir" -module-cache-path "$build_dir/module-cache" Sources/SSHHub/ApplicationDefaults.swift Tests/ApplicationDefaultsTests.swift -o "$build_dir/defaults-tests"
 "$build_dir/defaults-tests"
 swiftc -swift-version 5 -module-cache-path "$build_dir/module-cache" Sources/SSHHub/SSHConfig.swift Tests/Tests.swift -o "$build_dir/config-tests"
@@ -198,8 +198,9 @@ swiftc -parse-as-library -swift-version 5 -sdk "$sdk_dir" -module-cache-path "$b
 "$build_dir/advanced-tests"
 swiftc -parse-as-library -swift-version 5 -sdk "$sdk_dir" -module-cache-path "$build_dir/module-cache" "${advanced_sources[@]}" Tests/BackupServicesTests.swift -o "$build_dir/backup-services-tests" -framework AppKit -framework Security -framework LocalAuthentication -framework UserNotifications
 "$build_dir/backup-services-tests" "$build_dir/SSHWG"
-swiftc -parse-as-library -swift-version 5 -sdk "$sdk_dir" -module-cache-path "$build_dir/module-cache" Sources/SSHHub/SSHConfig.swift Sources/SSHHub/ConfigChanges.swift Sources/SSHHub/ConnectionAppearance.swift Sources/SSHHub/AliasTransfer.swift Sources/SSHHub/LocalConnections.swift Sources/SSHHub/PublicKeys.swift Sources/SSHHub/VaultSSHKeys.swift Sources/SSHHub/TerminalLauncher.swift Sources/SSHHub/ConsoleLaunch.swift Sources/SSHHub/ConnectionLaunch.swift Sources/SSHHub/CommandTask.swift Sources/SSHHub/RemoteFiles.swift Sources/SSHHub/VNCConnection.swift Tests/RemoteProtocolTests.swift -o "$build_dir/remote-protocol-tests" -framework AppKit
+swiftc -parse-as-library -swift-version 5 -sdk "$sdk_dir" -module-cache-path "$build_dir/module-cache" Sources/SSHHub/SSHConfig.swift Sources/SSHHub/ConfigChanges.swift Sources/SSHHub/ConnectionAppearance.swift Sources/SSHHub/AliasTransfer.swift Sources/SSHHub/LocalConnections.swift Sources/SSHHub/PublicKeys.swift Sources/SSHHub/VaultSSHKeys.swift Sources/SSHHub/TerminalLauncher.swift Sources/SSHHub/ConsoleLaunch.swift Sources/SSHHub/ConnectionLaunch.swift Sources/SSHHub/CommandTask.swift Sources/SSHHub/RemoteFiles.swift Sources/SSHHub/VNCConnection.swift Sources/SSHHub/VNCZRLEDecoder.swift Tests/RemoteProtocolTests.swift -o "$build_dir/remote-protocol-tests" -framework AppKit
 "$build_dir/remote-protocol-tests"
+python3 Tests/RemoteIntegrationTests.py --vnc-only "$build_dir/remote-protocol-tests"
 swiftc -parse-as-library -swift-version 5 -sdk "$sdk_dir" -module-cache-path "$build_dir/module-cache" Sources/SSHHub/SSHConfig.swift Sources/SSHHub/ConfigChanges.swift Sources/SSHHub/SavedCommands.swift Sources/SSHHub/ConnectionProbe.swift Sources/SSHHub/Tunnels.swift Sources/SSHHub/ToolkitRuntime.swift Sources/SSHHub/TLSSOCKSBridge.swift Sources/SSHHub/IPCalculator.swift Sources/SSHHub/Nmap.swift Sources/SSHHub/ExtraTools.swift Sources/SSHHub/TCPAvailability.swift Tests/ToolkitTests.swift -o "$build_dir/toolkit-tests" -framework Security
 "$build_dir/toolkit-tests"
 python3 Tests/TLSCertificateIntegrationTests.py "$build_dir/toolkit-tests"

@@ -144,6 +144,34 @@ import AppKit
         check(RecordAction.moving(interleaved, placement: .header, from: IndexSet(integer: 5), to: 0) == interleaved, "stale drag indexes do not change either group")
         let legacyAppearance = try JSONDecoder().decode(ConnectionAppearance.self, from: Data("{\"name\":\"Fixture\"}".utf8))
         check(legacyAppearance.pinnedFields == nil, "legacy pinned defaults")
+        check(legacyAppearance.environment == nil, "old appearance inherits without adding a label")
+        let accounting = try RecordEnvironment.makeCustom(badge: "  Учёт-1  ", title: " Бухгалтерия ", color: .teal)
+        check(accounting.badge == "Учёт-1" && accounting.title == "Бухгалтерия" && accounting.color == .teal, "preserve user spelling and palette")
+        check(accounting.id == RecordEnvironment.identifier(for: "учЁТ-1") && RecordEnvironment.identifier(for: "  QA ") == RecordEnvironment.identifier(for: "ｑａ"), "locale-independent case and width insensitive identifiers")
+        let short = try RecordEnvironment.makeCustom(badge: "QA", color: .green)
+        check(short.title == "QA" && short.customValue?.title == nil, "optional descriptive name")
+        for invalid in ["", "prod", "ＳＴＧ", "...", "q a", "q\na", "q\u{202e}a", "QA\u{FE0F}", "\u{034F}", String(repeating: "а", count: 13)] {
+            check((try? RecordEnvironment.makeCustom(badge: invalid, color: .blue)) == nil, "reject ambiguous, reserved or oversized badge")
+        }
+        for invalid in ["one\ntwo", "q\u{0000}a", String(repeating: "а", count: 81)] {
+            check((try? RecordEnvironment.makeCustom(badge: "QA", title: invalid, color: .blue)) == nil, "reject invalid custom name")
+        }
+        for (builtin, wire) in zip(RecordEnvironment.presets, ["production", "staging", "development", "lab"]) {
+            let old = Data(("\"" + wire + "\"").utf8)
+            check(try JSONDecoder().decode(RecordEnvironment.self, from: old) == builtin, "read the original preset")
+            check(try JSONEncoder().encode(builtin) == old, "preserve original string encoding")
+        }
+        struct LegacySetting: Decodable { let label: String? }
+        check(try JSONDecoder().decode(LegacySetting.self, from: JSONEncoder().encode(RecordEnvironmentSetting(label: accounting))).label == nil, "old readers can still open a record with a custom badge")
+        let invalidWire = Data(#"{"custom":{"badge":"PrOD","color":"blue"}}"#.utf8)
+        check((try? JSONDecoder().decode(RecordEnvironmentSetting.self, from: invalidWire)) == nil, "imported custom labels use the same validation")
+        for setting in [RecordEnvironmentSetting(label: .production), .init(label: nil), .init(label: accounting), .init(label: short)] {
+            let style = ConnectionAppearance(environment: setting)
+            let stored = ConnectionAppearance.setting(style, for: "owned", in: [:])
+            check(ConnectionAppearance.decode(try JSONEncoder().encode(stored))["owned"] == style && !style.isEmpty, "explicit label or suppression survives persistence")
+            let transferred = try AliasTransfer.decode(AliasTransfer(aliases: [TransferAlias(alias, group: "", favorite: false, appearance: style)]).encode())
+            check(transferred.aliases.first?.appearance.environment == setting, "record export keeps its explicit environment choice")
+        }
         var pinned = ConnectionAppearance(); pinned.pinnedFields = []
         let pinnedRoundtrip = try JSONDecoder().decode(ConnectionAppearance.self, from: JSONEncoder().encode(pinned))
         check(!pinned.isEmpty && pinned.validation == nil && pinnedRoundtrip.pinnedFields == [], "explicit hide-all survives persistence")

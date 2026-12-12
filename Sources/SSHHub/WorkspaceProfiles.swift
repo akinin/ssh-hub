@@ -10,6 +10,18 @@ struct HubProfile: Codable, Identifiable, Equatable {
             (folderAppearances ?? [:]).count <= 1000 && (folderAppearances ?? [:]).allSatisfy { ConnectionTree.validPath($0.key) && $0.value.validation == nil }
     }
 }
+extension RecordEnvironment {
+    static func resolved(_ record: RecordEnvironmentSetting? = nil, inFolder path: String, styles: [String: ConnectionAppearance]) -> Self? {
+        if let record { return record.label }
+        guard !styles.isEmpty else { return nil }
+        var components = ConnectionTree.components(path)
+        while !components.isEmpty {
+            if let setting = styles[components.joined(separator: "/")]?.environment { return setting.label }
+            components.removeLast()
+        }
+        return nil
+    }
+}
 struct HubProfiles: Codable, Equatable {
     static let homeID = UUID(uuidString: "659F5011-D630-4CB0-87A8-49E923858141")!
     static let workID = UUID(uuidString: "2C9C6796-8CE4-4E39-A520-16B044515382")!
@@ -105,7 +117,7 @@ struct FolderRenamePlan {
         for key in changed { groups[key] = sourceGroups[key].map { path(ConnectionTree.normalized($0)) } }
         profiles.profiles[index].folderPaths = Array(Set((source.profiles[index].folderPaths ?? []).map(path) + [new])).sorted()
         profiles.profiles[index].folderAppearances = Dictionary((source.profiles[index].folderAppearances ?? [:]).map { (path($0.key), $0.value) }, uniquingKeysWith: { first, _ in first })
-        profiles.profiles[index].folderAppearances = ConnectionAppearance.setting(ConnectionAppearance(logo: appearance.logo), for: new, in: profiles.profiles[index].folderAppearances ?? [:])
+        profiles.profiles[index].folderAppearances = ConnectionAppearance.setting(appearance.folderStyle, for: new, in: profiles.profiles[index].folderAppearances ?? [:])
         // Shared records change their common group. Keep independently created
         // folders in other profiles and copy their style to the new path.
         for other in profiles.profiles.indices where other != index {

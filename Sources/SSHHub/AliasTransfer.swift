@@ -11,6 +11,7 @@ struct TransferAlias: Codable, Identifiable {
     var favorite: Bool
     var displayName: String?
     var logo: Data?
+    var environment: RecordEnvironmentSetting?
     var addresses: RecordAddressPair? = nil
     var actionTiles: [RecordActionStyle]? = nil
     var pinnedFields: [String]? = nil
@@ -42,7 +43,7 @@ struct TransferAlias: Codable, Identifiable {
         }
         return draft.validation(existing: existing)
     }
-    var appearance: ConnectionAppearance { ConnectionAppearance(name: displayName ?? "", logo: logo, addresses: addresses, actionTiles: actionTiles, pinnedFields: pinnedFields, reminders: reminders?.map { var value = $0; value.licenseFile = nil; value.note = nil; return value }, reminderAppearance: reminderAppearance) }
+    var appearance: ConnectionAppearance { ConnectionAppearance(name: displayName ?? "", logo: logo, addresses: addresses, actionTiles: actionTiles, pinnedFields: pinnedFields, reminders: reminders?.map { var value = $0; value.licenseFile = nil; value.note = nil; return value }, reminderAppearance: reminderAppearance, environment: environment) }
     var id: String { name }
     var draft: AliasDraft {
         var value = AliasDraft()
@@ -56,6 +57,7 @@ struct TransferAlias: Codable, Identifiable {
         self.group = group; self.favorite = favorite
         authentication = entry.authentication == .automatic ? nil : entry.authentication
         displayName = appearance.trimmedName.isEmpty ? (entry.localID == nil ? nil : entry.name) : appearance.trimmedName; logo = appearance.logo; addresses = appearance.addresses; actionTiles = appearance.actionTiles; pinnedFields = appearance.pinnedFields; reminders = appearance.reminders?.map { var value = $0; value.licenseFile = nil; value.note = nil; return value }; reminderAppearance = appearance.reminderAppearance
+        environment = appearance.environment
         standalone = entry.localID == nil ? nil : true; recordKind = entry.recordKind; website = entry.website; serial = entry.serial; transport = entry.transport
     }
 }
