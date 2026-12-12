@@ -40,6 +40,20 @@ final class VNCZRLETests: XCTestCase {
         XCTAssertEqual(pixels, bgrx(Array(repeating: 7, count: 192 * 64)))
     }
 
+    func testRawPixelAcrossDeflateBlocksWithNoPaddingAtEnd() throws {
+        let bgr = (0..<18).map { UInt8($0) }
+        let bytes: [UInt8] = [0] + bgr
+        let expected = Data((0..<6).flatMap { Array(bgr[($0 * 3)..<($0 * 3 + 3)]) + [0] })
+        for split in 1..<bytes.count {
+            // End one stored block in the middle of any BGR triple. The
+            // decoder must not load a fourth byte beyond this block.
+            let first = packet(Array(bytes.prefix(split))).dropLast(5)
+            let second = packet(Array(bytes.dropFirst(split))).dropFirst(2)
+            let payload = Data(first) + Data(second)
+            XCTAssertEqual(try decode(payload, width: 3, height: 2), expected)
+        }
+    }
+
     func testSolidTilesAtOffsetWithPartialRightAndBottomEdges() throws {
         let decoder = try XCTUnwrap(VNCZRLEDecoder())
         let tiles = packet([1, 1, 22, 33, 1, 2, 22, 33, 1, 3, 22, 33, 1, 4, 22, 33])

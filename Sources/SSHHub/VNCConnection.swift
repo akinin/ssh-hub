@@ -14,11 +14,26 @@ enum VNCTransportError: LocalizedError {
     }
 }
 
+// Local wall-clock costs for a completed update. Waiting includes time the
+// desktop is unchanged. With pipelining this is not a measurement of TCP RTT.
+struct VNCFrameTiming: Sendable {
+    let waitMS: Double
+    let receiveMS: Double
+    let decodeMS: Double
+
+    init(waitingSince: UInt64, started: UInt64, completed: UInt64, decoding: UInt64) {
+        waitMS = Double(started - waitingSince) / 1_000_000
+        receiveMS = Double(completed - started - decoding) / 1_000_000
+        decodeMS = Double(decoding) / 1_000_000
+    }
+}
+
 struct VNCStatistics: Sendable {
     let encoding: String
     let framesPerSecond: Double
     let bytesPerSecond: Double
     let receivedBytes: UInt64
+    var lastFrame: VNCFrameTiming?
 }
 
 enum VNCFrameEncoding: String, CaseIterable {
@@ -35,6 +50,7 @@ struct VNCStatisticsMeter {
     private var buckets: [Bucket] = []
     private var receivedBytes: UInt64 = 0
     private var encoding = "—"
+    private var lastFrame: VNCFrameTiming?
 
     private mutating func advance(to nanoseconds: UInt64) {
         let tick = nanoseconds / 100_000_000
@@ -49,17 +65,18 @@ struct VNCStatisticsMeter {
         buckets[buckets.count - 1].bytes += UInt64(bytes)
     }
 
-    mutating func sample(encodings: Set<VNCFrameEncoding>,
+    mutating func sample(encodings: Set<VNCFrameEncoding>, timing: VNCFrameTiming? = nil,
                          at nanoseconds: UInt64 = DispatchTime.now().uptimeNanoseconds) -> VNCStatistics {
         advance(to: nanoseconds)
         if !encodings.isEmpty {
             buckets[buckets.count - 1].frames += 1
             encoding = VNCFrameEncoding.allCases.filter(encodings.contains).map(\.rawValue).joined(separator: " + ")
+            lastFrame = timing
         }
         return VNCStatistics(encoding: encoding,
                              framesPerSecond: buckets.reduce(0.0) { $0 + Double($1.frames) },
                              bytesPerSecond: buckets.reduce(0.0) { $0 + Double($1.bytes) },
-                             receivedBytes: receivedBytes)
+                             receivedBytes: receivedBytes, lastFrame: lastFrame)
     }
 }
 
@@ -68,9 +85,18 @@ final class TCPByteStream: @unchecked Sendable {
     private let queue = DispatchQueue(label: "ssh-hub.vnc")
     private let lock = NSLock()
     private var startContinuation: CheckedContinuation<Void, Error>?
-    // Both recording and sampling run exclusively on the connection's single reader task.
+    // The receive loop is the only reader. Keep surplus bytes from the same
+    // TCP delivery so small RFB fields don't each incur a queue hand-off.
+    private var buffered = Data()
+    private var reachedEOF = false
+    private static let readAhead = 64 * 1024
     var meter = VNCStatisticsMeter()
-    init(host: String, port: UInt16) { connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: .tcp) }
+    init(host: String, port: UInt16) {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!,
+                                  using: NWParameters(tls: nil, tcp: tcp))
+    }
     func start() async throws {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -94,23 +120,44 @@ final class TCPByteStream: @unchecked Sendable {
     private func finishStart(_ result: Result<Void, Error>) -> Bool { lock.lock(); let pending = startContinuation; startContinuation = nil; lock.unlock(); pending?.resume(with: result); return pending != nil }
     func read(_ count: Int) async throws -> Data {
         guard count >= 0, count <= 34_000_000 else { throw ConfigError.message("Недопустимый размер ответа VNC.") }
+        try Task.checkCancellation()
+        if count == 0 { return Data() }
         var bytes = Data()
+        if !buffered.isEmpty {
+            let take = min(count, buffered.count)
+            // Rebase slices to zero for the protocol's absolute byte offsets.
+            bytes = Data(buffered.prefix(take))
+            buffered.removeFirst(take)
+        }
         while bytes.count < count {
             try Task.checkCancellation()
+            guard !reachedEOF else { throw VNCTransportError.connectionClosed }
             let remaining = count - bytes.count
-            let chunk: Data = try await withTaskCancellationHandler(operation: {
+            let (chunk, complete): (Data, Bool) = try await withTaskCancellationHandler(operation: {
                 try await withCheckedThrowingContinuation { continuation in
-                    connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { data, _, complete, error in
-                        if let error { continuation.resume(throwing: error) }
-                        else if let data, !data.isEmpty { continuation.resume(returning: data) }
+                    connection.receive(minimumIncompleteLength: min(remaining, Self.readAhead),
+                                       maximumLength: max(remaining, Self.readAhead)) { data, _, complete, error in
+                        if let data, !data.isEmpty { continuation.resume(returning: (data, complete || error != nil)) }
+                        else if error == .posix(.ENODATA) { continuation.resume(throwing: VNCTransportError.connectionClosed) }
+                        else if let error { continuation.resume(throwing: error) }
                         else if complete { continuation.resume(throwing: VNCTransportError.connectionClosed) }
                         else { continuation.resume(throwing: ConfigError.message("Пустой ответ VNC.")) }
                     }
                 }
             }, onCancel: { self.close() })
-            meter.record(bytes: chunk.count)
-            bytes.append(chunk)
+            // A FIN may accompany useful bytes, including another whole RFB
+            // message. Drain those bytes before reporting the disconnect.
+            reachedEOF = complete
+            if chunk.count > remaining {
+                buffered = chunk.dropFirst(remaining)
+                bytes.append(chunk.prefix(remaining))
+            } else if bytes.isEmpty {
+                bytes = chunk
+            } else {
+                bytes.append(chunk)
+            }
         }
+        meter.record(bytes: count)
         return bytes
     }
     func send(_ data: Data) { connection.send(content: data, completion: .contentProcessed { _ in }) }
@@ -218,58 +265,96 @@ final class VNCConnection: @unchecked Sendable {
         var pixels = Data(count: width * height * 4)
         var needsFullFrame = true
         request(incremental: false)
+        var waitingSince = DispatchTime.now().uptimeNanoseconds
         while !Task.isCancelled {
             let type = try await stream.read(1)[0]
             var encodings = Set<VNCFrameEncoding>()
+            var timing: VNCFrameTiming?
             if type == 0 {
+                let started = DispatchTime.now().uptimeNanoseconds
+                var decoding: UInt64 = 0
                 let update = try await stream.read(3), count = DesktopWire.u16(update, 1)
                 guard count <= 4096 else { throw ConfigError.message("Слишком много прямоугольников VNC.") }
-                for _ in 0..<count {
+                for index in 0..<count {
                     let rect = try await stream.read(12)
                     let x = DesktopWire.u16(rect), y = DesktopWire.u16(rect, 2), w = DesktopWire.u16(rect, 4), h = DesktopWire.u16(rect, 6), encoding = Int32(bitPattern: DesktopWire.u32(rect, 8))
                     if encoding == -223 {
+                        guard index == count - 1 else { throw ConfigError.message("VNC: смена размера должна завершать обновление.") }
                         width = w; height = h
                         try dimensions()
                         pixels = Data(count: width * height * 4)
                         needsFullFrame = true
                         encodings.removeAll()
+                        request(incremental: false)
                         continue
                     }
                     guard w > 0, h > 0, x + w <= width, y + h <= height else { throw ConfigError.message("VNC: прямоугольник за границами экрана.") }
+                    guard encoding == 0 || encoding == 1 || (encoding == 16 && zrle != nil) else {
+                        throw ConfigError.message("VNC: сервер прислал несогласованное кодирование \(encoding).")
+                    }
+                    // DesktopSize can only occur last (RFC 6143 §7.8.2). Once
+                    // this header is known, overlap the next request with the
+                    // remaining payload and decoding. Keep one request in flight.
+                    if index == count - 1 { request(incremental: true) }
                     if encoding == 16, let zrle {
                         let length = Int(DesktopWire.u32(try await stream.read(4)))
                         guard length > 0, length <= VNCZRLEDecoder.compressedLimit(width: w, height: h) else {
                             throw ConfigError.message("VNC: недопустимый размер блока ZRLE.")
                         }
                         let compressed = try await stream.read(length)
+                        let decodeStart = DispatchTime.now().uptimeNanoseconds
                         try zrle.decode(compressed, x: x, y: y, width: w, height: h,
                                         screenWidth: width, screenHeight: height, pixels: &pixels)
+                        decoding += DispatchTime.now().uptimeNanoseconds - decodeStart
                         encodings.insert(.zrle)
                         continue
                     }
-                    let source: Data
                     if encoding == 0 {
-                        source = try await stream.read(w * h * 4)
+                        let source = try await stream.read(w * h * 4)
+                        let decodeStart = DispatchTime.now().uptimeNanoseconds
+                        if w == width && h == height {
+                            pixels = source
+                        } else {
+                            for row in 0..<h {
+                                let start = ((y + row) * width + x) * 4
+                                pixels.replaceSubrange(start..<(start + w * 4), with: source[row * w * 4..<(row + 1) * w * 4])
+                            }
+                        }
+                        decoding += DispatchTime.now().uptimeNanoseconds - decodeStart
                         encodings.insert(.raw)
-                    } else if encoding == 1 {
+                    } else {
                         let point = try await stream.read(4), sx = DesktopWire.u16(point), sy = DesktopWire.u16(point, 2)
                         guard sx + w <= width, sy + h <= height else { throw ConfigError.message("VNC: неверный CopyRect.") }
-                        var copy = Data(); for row in 0..<h { copy.append(pixels[((sy + row) * width + sx) * 4..<((sy + row) * width + sx + w) * 4]) }; source = copy
+                        let decodeStart = DispatchTime.now().uptimeNanoseconds
+                        // Copy bottom-up when scrolling down. memmove also covers
+                        // horizontal overlap without allocating a second rectangle.
+                        pixels.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                            let base = bytes.baseAddress!
+                            for i in 0..<h {
+                                let row = sy < y ? h - i - 1 : i
+                                let src = ((sy + row) * width + sx) * 4
+                                let dst = ((y + row) * width + x) * 4
+                                memmove(base + dst, base + src, w * 4)
+                            }
+                        }
+                        decoding += DispatchTime.now().uptimeNanoseconds - decodeStart
                         encodings.insert(.copyRect)
-                    } else { throw ConfigError.message("VNC: сервер прислал несогласованное кодирование \(encoding).") }
-                    for row in 0..<h { pixels.replaceSubrange(((y + row) * width + x) * 4..<((y + row) * width + x + w) * 4, with: source[row * w * 4..<(row + 1) * w * 4]) }
+                    }
                 }
                 if !encodings.isEmpty {
+                    timing = VNCFrameTiming(waitingSince: waitingSince, started: started,
+                                            completed: DispatchTime.now().uptimeNanoseconds, decoding: decoding)
                     frame(width, height, pixels)
                     needsFullFrame = false
                 }
-                request(incremental: !needsFullFrame)
+                if count == 0 { request(incremental: !needsFullFrame) }
+                waitingSince = DispatchTime.now().uptimeNanoseconds
             } else if type == 3 {
                 let header = try await stream.read(7), count = DesktopWire.u32(header, 3)
                 guard count <= DesktopWire.clipboardLimit else { throw ConfigError.message("Слишком большой буфер обмена VNC.") }
                 clipboard(DesktopWire.serverCutText(try await stream.read(Int(count)), utf8: clipboardUTF8))
             } else if type != 2 { throw ConfigError.message("VNC: неизвестное сообщение \(type).") }
-            statistics(stream.meter.sample(encodings: encodings))
+            statistics(stream.meter.sample(encodings: encodings, timing: timing))
         }
     }
     private func dimensions() throws { guard DesktopWire.validSize(width: width, height: height) else { throw ConfigError.message("VNC: поддерживается экран до 3840 × 2160.") } }

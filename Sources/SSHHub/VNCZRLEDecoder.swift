@@ -154,7 +154,24 @@ private struct ZRLEReader {
         for index in 0..<colors { palette[index] = try color() }
         switch mode {
         case 0:
-            for index in 0..<size { tile[index] = try color() }
+            // A 32-bit load expands a BGR triple in one read. Keep its extra
+            // byte inside the inflated span, even at the last pixel of a tile.
+            let raw = UnsafeRawBufferPointer(buffer)
+            var index = 0
+            while index < size {
+                let contiguous = min(size - index, max(0, count - offset - 1) / 3)
+                for i in index..<(index + contiguous) {
+                    let word = raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+                    tile[i] = word & UInt32(0x00ff_ffff).littleEndian
+                    offset += 3
+                }
+                index += contiguous
+                if index < size {
+                    // This triple may span two or more inflate blocks.
+                    tile[index] = try color()
+                    index += 1
+                }
+            }
         case 1:
             for index in 0..<size { tile[index] = palette[0] }
         case 2...16:

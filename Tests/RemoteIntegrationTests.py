@@ -166,7 +166,32 @@ def run_checked(args, timeout=60):
 
 def vnc_request(connection, width, height, incremental):
     expected = struct.pack("!BBHHHH", 3, incremental, 0, 0, width, height)
-    assert exact(connection, 10) == expected
+    actual = exact(connection, 10)
+    assert actual == expected, (actual, expected)
+
+
+def vnc_update(connection, send, width, height, *rectangles):
+    # Withhold the final rectangle's payload until the client requests the next
+    # update. This tests ordering directly, without assumptions about CPU speed.
+    prefix = struct.pack("!BBH", 0, 0, len(rectangles)) + b"".join(rectangles[:-1])
+    last = rectangles[-1]
+    send(prefix + last[:12])
+    resize = struct.unpack_from("!i", last, 8)[0] == -223
+    vnc_request(connection, width, height, incremental=not resize)
+    if not resize:
+        send(last[12:])
+
+
+def vnc_gradient():
+    # Raw CPIXEL tiles with a horizontal gradient and 8-row bands.
+    tiles = bytearray()
+    for top in range(0, 480, 64):
+        for left in range(0, 1920, 64):
+            tiles.append(0)
+            for y in range(top, min(top + 64, 480), 8):
+                row = b"".join(struct.pack("<HB", x, y // 8) for x in range(left, left + 64))
+                tiles.extend(row * 8)
+    return tiles
 
 
 def vnc_zrle_updates(connection, send):
@@ -177,42 +202,40 @@ def vnc_zrle_updates(connection, send):
         compressed = compressor.compress(tiles) + compressor.flush(zlib.Z_SYNC_FLUSH)
         return struct.pack("!HHHHiI", x, y, width, height, 16, len(compressed)) + compressed
 
-    def update(*rectangles):
-        send(struct.pack("!BBH", 0, 0, len(rectangles)) + b"".join(rectangles))
+    update = partial(vnc_update, connection, send)
 
     a, b = bytes([3, 2, 1]), bytes([6, 5, 4])
     c, d = bytes([9, 8, 7]), bytes([12, 11, 10])
     left, right = b"\x00" + a + c, b"\x00" + b + d
-    update(zrle(0, 0, 1, 2, left), zrle(1, 0, 1, 2, right))
-    vnc_request(connection, 2, 2, incremental=True)
+    update(2, 2, zrle(0, 0, 1, 2, left), zrle(1, 0, 1, 2, right))
 
     copy = struct.pack("!HHHHiHH", 0, 0, 1, 1, 1, 1, 1)
     raw = struct.pack("!HHHHi", 1, 0, 1, 1, 0) + bytes([255, 128, 64, 0])
-    update(copy, raw, zrle(1, 1, 1, 1, b"\x01" + a))
-    vnc_request(connection, 2, 2, incremental=True)
+    update(2, 2, copy, raw, zrle(1, 1, 1, 1, b"\x01" + a))
 
-    update(struct.pack("!HHHHi", 0, 0, 65, 2, -223))
-    vnc_request(connection, 65, 2, incremental=False)
-    # Two 64-pixel runs, then a short edge tile repeated from the first update.
-    runs = b"\x80" + a + b"\x3f" + c + b"\x3f"
-    update(zrle(0, 0, 65, 2, runs + right))
-    vnc_request(connection, 65, 2, incremental=True)
+    # An update ending in DesktopSize must request only the new full screen
+    # even when an earlier rectangle contained pixels at the old resolution.
+    update(65, 4, zrle(0, 0, 1, 2, left), struct.pack("!HHHHi", 0, 0, 65, 4, -223))
+    # Four 64-pixel runs and a short edge tile. Each row has a distinct marker.
+    runs = b"\x80" + b"".join(color + b"\x3f" for color in (a, c, b, d))
+    update(65, 4, zrle(0, 0, 65, 4, runs + right + a + c))
 
-    # Full-size synthetic display: a horizontal gradient with 8-row bands.
+    def move(sx, sy, x, y, w, h):
+        return struct.pack("!HHHHiHH", x, y, w, h, 1, sx, sy)
+
+    # Place a marker at the left before overlapping shifts right and left.
+    update(65, 4, move(64, 0, 0, 0, 1, 1), move(0, 0, 1, 0, 64, 1), move(1, 1, 0, 1, 64, 1))
+    # Scroll the first 64 columns down one row and the final column up one.
+    update(65, 4, move(0, 0, 0, 1, 64, 3), move(64, 1, 64, 0, 1, 3))
+
     # Feed raw CPIXEL tiles through zlib so both wire and expanded data span many reads.
     width, height = 1920, 480
-    update(struct.pack("!HHHHi", 0, 0, width, height, -223))
+    update(width, height, struct.pack("!HHHHi", 0, 0, width, height, -223))
+    # A zero-rectangle response cannot satisfy the full request after resizing.
+    send(b"\0\0\0\0")
     vnc_request(connection, width, height, incremental=False)
-    tiles = bytearray()
-    for top in range(0, height, 64):
-        for left in range(0, width, 64):
-            tiles.append(0)
-            for y in range(top, min(top + 64, height), 8):
-                row = b"".join(struct.pack("<HB", x, y // 8) for x in range(left, left + 64))
-                tiles.extend(row * 8)
-    rectangle = zrle(0, 0, width, height, tiles)
-    update(rectangle)
-    vnc_request(connection, width, height, incremental=True)
+    rectangle = zrle(0, 0, width, height, vnc_gradient())
+    update(width, height, rectangle)
     print(f"Synthetic {width}x{height} payload: ZRLE {len(rectangle) - 12} bytes, Raw {width * height * 4} bytes")
 
 
@@ -222,7 +245,38 @@ def vnc_clipboard(connection, text, reply):
     assert exact(connection, len(reply)) == reply
 
 
-def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False):
+def vnc_benchmark(connection, count):
+    # Pre-encode full frames so the measurement excludes Python compression.
+    compressor = zlib.compressobj()
+    tiles = vnc_gradient()
+    payloads = []
+    for index in range(count):
+        tiles[1] = index
+        compressed = compressor.compress(tiles) + compressor.flush(zlib.Z_SYNC_FLUSH)
+        payloads.append(struct.pack("!I", len(compressed)) + compressed)
+
+    # Model independent request turnaround and transfer time. Both serial
+    # and pipelined clients can finish; only correctness, never FPS, is gated.
+    print("Synthetic RFB loopback: 40 ms request turnaround + 45 ms payload delay", flush=True)
+    header = struct.pack("!BBHHHHHi", 0, 0, 1, 0, 0, 1920, 480, 16)
+    connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    request_time = time.monotonic()
+    for payload in payloads:
+        time.sleep(max(0, request_time + 0.040 - time.monotonic()))
+        connection.sendall(header)
+        due = time.monotonic() + 0.045
+        early = select.select([connection], [], [], 0.045)[0]
+        if early:
+            vnc_request(connection, 1920, 480, incremental=True)
+            request_time = time.monotonic()
+        time.sleep(max(0, due - time.monotonic()))
+        connection.sendall(payload)
+        if not early:
+            vnc_request(connection, 1920, 480, incremental=True)
+            request_time = time.monotonic()
+
+
+def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False, benchmark_count=0):
     try:
         from cryptography.hazmat.primitives.ciphers import Cipher, modes
         from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
@@ -246,11 +300,15 @@ def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False):
             send(b"\0" * 4)
             assert exact(connection, 1) == b"\1"
             pixel_format = bytes([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
-            send(struct.pack("!HH", 2, 2) + pixel_format + struct.pack("!I", 7) + b"fixture")
+            width, height = (1920, 480) if benchmark_count else (2, 2)
+            send(struct.pack("!HH", width, height) + pixel_format + struct.pack("!I", 7) + b"fixture")
             assert exact(connection, 20) == b"\0" * 4 + pixel_format
             assert exact(connection, 4) == struct.pack("!BBH", 2, 0, 4)
             assert struct.unpack("!4i", exact(connection, 16)) == (16, 1, 0, -223)
-            vnc_request(connection, 2, 2, incremental=False)
+            vnc_request(connection, width, height, incremental=False)
+            if benchmark_count:
+                vnc_benchmark(connection, benchmark_count)
+                return
             if oversized_clipboard:
                 # Reject the length before attempting to read any payload.
                 connection.sendall(struct.pack("!B3xI", 3, 1_000_001))
@@ -263,14 +321,11 @@ def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False):
                 vnc_clipboard(connection, b"Caf\xe9", "Проверка".encode())
                 return
             pixels = bytes([3, 2, 1, 0, 6, 5, 4, 0, 9, 8, 7, 0, 12, 11, 10, 0])
-            connection.sendall(b"\0\0\0\1" + struct.pack("!HHHHi", 0, 0, 2, 2, 0) + pixels)
-            pointer, keys, requested = False, 0, False
-            while not pointer or keys < 2 or not requested:
+            vnc_update(connection, send, 2, 2, struct.pack("!HHHHi", 0, 0, 2, 2, 0) + pixels)
+            pointer, keys = False, 0
+            while not pointer or keys < 2:
                 kind = exact(connection, 1)[0]
-                if kind == 3:
-                    assert exact(connection, 9) == struct.pack("!BHHHH", 1, 0, 0, 2, 2)
-                    requested = True
-                elif kind == 5:
+                if kind == 5:
                     payload = exact(connection, 5)
                     assert payload == b"\1\0\1\0\1"
                     pointer = True
@@ -281,6 +336,10 @@ def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False):
                 else:
                     raise AssertionError("unexpected VNC input")
             vnc_clipboard(connection, "Café\nété".encode("latin-1"), "Résumé\nmañana".encode("latin-1"))
+            # Coalesced empty update and Bell, immediately followed by FIN.
+            connection.sendall(b"\0\0\0\0\2")
+            connection.shutdown(socket.SHUT_WR)
+            vnc_request(connection, 2, 2, incremental=True)
     except Exception as error:
         errors.append(error)
 
@@ -389,6 +448,10 @@ def run_vnc_tests(checks):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--vnc-benchmark":
+        count = 25
+        run_loopback(sys.argv[2], "--vnc-benchmark", partial(vnc_fixture, benchmark_count=count), str(count))
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--vnc-only":
         run_vnc_tests(sys.argv[2])
         return

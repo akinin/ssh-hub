@@ -92,9 +92,16 @@ struct VNCControls: View {
                             Text("Статистика VNC").font(.headline)
                             LabeledContent("Разрешение", value: "\(image.width) × \(image.height)")
                             LabeledContent("Кодирование", value: sample.encoding)
-                            LabeledContent("Обновления", value: "\(Int(sample.framesPerSecond)) FPS")
+                            LabeledContent("Обновления от сервера", value: "\(Int(sample.framesPerSecond)) FPS")
                             LabeledContent("Входящий поток", value: bytes(sample.bytesPerSecond) + "/с")
                             LabeledContent("Получено за сеанс", value: bytes(Double(sample.receivedBytes)))
+                            if let timing = sample.lastFrame {
+                                Divider()
+                                Text("Последнее обновление").font(.subheadline.bold())
+                                LabeledContent("Ожидание", value: milliseconds(timing.waitMS))
+                                LabeledContent("Приём данных", value: milliseconds(timing.receiveMS))
+                                LabeledContent("Декодирование", value: milliseconds(timing.decodeMS))
+                            }
                         }.monospacedDigit().frame(minWidth: 270).padding()
                     } else { Text(session.status).padding() }
                 }
@@ -104,5 +111,9 @@ struct VNCControls: View {
 
     private func bytes(_ value: Double) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .file)
+    }
+
+    private func milliseconds(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(1))) + " мс"
     }
 }

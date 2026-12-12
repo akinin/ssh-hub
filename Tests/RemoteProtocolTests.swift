@@ -15,10 +15,20 @@ final class FrameCheck: @unchecked Sendable {
         var frames = [(width: 2, height: 2, pixels: Data(a + b + c + d))]
         if zrle {
             frames.append((2, 2, Data(d + [255, 128, 64, 0] + c + a)))
-            // DesktopSize alone must not publish a blank frame. The next update has two tiles.
-            let top = Array(repeating: a, count: 64) + [b]
-            let bottom = Array(repeating: c, count: 64) + [d]
-            frames.append((65, 2, Data((top + bottom).joined())))
+            // DesktopSize must not publish a blank or stale frame. The new
+            // screen has two tiles, then overlapping horizontal and vertical moves.
+            func row(_ color: [UInt8], _ edge: [UInt8]) -> [[UInt8]] {
+                Array(repeating: color, count: 64) + [edge]
+            }
+            let rows = [row(a, b), row(c, d), row(b, a), row(d, c)]
+            frames.append((65, 4, Data(rows.joined().joined())))
+            let shiftedRight = [b, b] + Array(repeating: a, count: 63)
+            let shiftedLeft = Array(repeating: c, count: 63) + [d, d]
+            let horizontal = [shiftedRight, shiftedLeft, rows[2], rows[3]]
+            frames.append((65, 4, Data(horizontal.joined().joined())))
+            var vertical = [shiftedRight, shiftedRight, shiftedLeft, rows[2]]
+            for (index, edge) in [d, a, c, c].enumerated() { vertical[index][64] = edge }
+            frames.append((65, 4, Data(vertical.joined().joined())))
             var gradient = Data(capacity: 1920 * 480 * 4)
             for band in UInt8(0)..<60 {
                 var row = Data(capacity: 1920 * 4)
@@ -45,6 +55,7 @@ final class FrameCheck: @unchecked Sendable {
     func record(_ sample: VNCStatistics) {
         lock.lock(); defer { lock.unlock() }
         guard sample.receivedBytes > (samples.last?.receivedBytes ?? 0) else { fatalError("VNC byte counter stalled") }
+        guard sample.lastFrame != nil else { fatalError("Missing VNC frame timing") }
         samples.append(sample)
     }
 
@@ -62,28 +73,66 @@ final class FrameCheck: @unchecked Sendable {
         }
         if zrle {
             guard samples.map(\.encoding) == ["ZRLE", "ZRLE + CopyRect + Raw", "ZRLE + CopyRect + Raw",
-                                              "ZRLE", "ZRLE", "ZRLE", "ZRLE", "ZRLE"] else {
+                                              "ZRLE", "CopyRect", "CopyRect", "CopyRect", "CopyRect",
+                                              "ZRLE", "ZRLE", "ZRLE"] else {
                 fatalError("Unexpected VNC encoding history")
             }
-            let total = samples[5].receivedBytes
+            let total = samples[samples.count - 3].receivedBytes
             let report = "Принято байт\n\(total)"
             guard clipboardMessages == [report, "Café"],
-                  samples[7].receivedBytes == total + UInt64(report.utf8.count + 8 + 4 + 8) else {
+                  samples.last?.receivedBytes == total + UInt64(report.utf8.count + 8 + 4 + 8) else {
                 fatalError("VNC wire byte count, UTF-8 clipboard or Latin-1 fallback differs")
             }
         } else {
-            // 65 handshake bytes + 32 Raw update bytes + 16 ServerCutText bytes.
-            guard samples.map(\.encoding) == ["Raw", "Raw"], samples.map(\.receivedBytes) == [97, 113],
+            // 65 handshake + 32 Raw + 16 ServerCutText + 4 empty update + 1 Bell.
+            guard samples.map(\.encoding) == ["Raw", "Raw", "Raw", "Raw"],
+                  samples.map(\.receivedBytes) == [97, 113, 117, 118],
                   clipboardMessages == ["Café\nété"] else {
                 fatalError("VNC Raw byte count or Latin-1 clipboard differs")
             }
         }
     }
 }
+
+private final class VNCBenchmark: @unchecked Sendable {
+    private let lock = NSLock()
+    private var start: TimeInterval = 0, end: TimeInterval = 0
+    private var count = 0
+    // Keep the last frame alive, like the displayed image in DesktopSession.
+    private var previous = Data()
+
+    func record(_ width: Int, _ height: Int, _ pixels: Data) {
+        lock.lock(); defer { lock.unlock() }
+        guard width == 1920, height == 480, pixels.count == width * height * 4,
+              Int(pixels[0]) == count, count == 0 || Int(previous[0]) == count - 1 else {
+            fatalError("Missing, mutated or out-of-order VNC benchmark frame")
+        }
+        previous = pixels
+        end = ProcessInfo.processInfo.systemUptime
+        if count == 0 { start = end }
+        count += 1
+    }
+
+    func report(expected: Int) {
+        lock.lock(); defer { lock.unlock() }
+        guard count == expected, count > 1, end > start else { fatalError("Incomplete VNC benchmark") }
+        print(String(format: "Decoded %d full 1920×480 ZRLE frames: %.2f FPS", count, Double(count - 1) / (end - start)))
+    }
+}
+
 @main struct RemoteProtocolTests {
     static func check(_ value: Bool, _ label: String) { if !value { fatalError(label) } }
     static func main() async throws {
         let args = CommandLine.arguments
+        if args.count > 1, args[1] == "--vnc-benchmark" {
+            let client = VNCConnection(host: "127.0.0.1", port: UInt16(args[2])!)
+            let benchmark = VNCBenchmark()
+            do {
+                try await client.run(password: "fixture-secret") { benchmark.record($0, $1, $2) }
+            } catch VNCTransportError.connectionClosed { }
+            benchmark.report(expected: Int(args[3])!)
+            return
+        }
         if args.count > 1, args[1] == "--vnc-oversized-clipboard" {
             let client = VNCConnection(host: "127.0.0.1", port: UInt16(args[2])!)
             do {
@@ -119,7 +168,7 @@ final class FrameCheck: @unchecked Sendable {
                 fatalError("Expected VNC transport EOF")
             } catch VNCTransportError.connectionClosed { }
             frames.verifySession()
-            print(zrle ? "PASS VNC continuous ZRLE/CopyRect/Raw/DesktopSize, statistics, view-only and UTF-8"
+            print(zrle ? "PASS VNC early requests, continuous ZRLE, overlapping CopyRect, Raw, DesktopSize, timing, view-only and UTF-8"
                        : "PASS VNC Raw frame/authentication/input, statistics and Latin-1")
             return
         }
