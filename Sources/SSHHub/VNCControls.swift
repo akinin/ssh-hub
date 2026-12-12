@@ -19,7 +19,7 @@ final class VNCTelemetry: @unchecked Sendable {
         guard let latest else { return nil }
         if now - timestamp < 1 { return latest }
         return VNCStatistics(encoding: latest.encoding, framesPerSecond: 0, bytesPerSecond: 0,
-                             receivedBytes: latest.receivedBytes)
+                             receivedBytes: latest.receivedBytes, prefetchedRequests: latest.prefetchedRequests)
     }
 }
 
@@ -95,6 +95,13 @@ struct VNCControls: View {
                             LabeledContent("Обновления от сервера", value: "\(Int(sample.framesPerSecond)) FPS")
                             LabeledContent("Входящий поток", value: bytes(sample.bytesPerSecond) + "/с")
                             LabeledContent("Получено за сеанс", value: bytes(Double(sample.receivedBytes)))
+                            if let count = sample.prefetchedRequests {
+                                Divider()
+                                Toggle("Запрашивать кадры заранее", isOn: $session.vncPrefetch)
+                                    .toggleStyle(.switch)
+                                    .help("Для LibVNCServer при движении на экране. Может увеличить трафик и нагрузку на сервер.")
+                                LabeledContent("Дополнительных запросов", value: String(count))
+                            }
                             if let timing = sample.lastFrame {
                                 Divider()
                                 Text("Последнее обновление").font(.subheadline.bold())

@@ -117,6 +117,9 @@ final class DesktopFrameDelivery: @unchecked Sendable {
     private let fullScreen = VNCFullScreenController()
     @Published var isVNCFullScreen = false
     @Published var vncScale: VNCScale = .fit
+    @Published var vncPrefetch = true {
+        didSet { vnc?.setPrefetch(vncPrefetch) }
+    }
     @Published private(set) var viewOnly: Bool
     @Published private(set) var autoReconnect: Bool
     @Published private(set) var hasVNCClipboard = false
@@ -226,6 +229,7 @@ final class DesktopFrameDelivery: @unchecked Sendable {
             let target = try Self.vncTarget(entry, tunnelPort: tunnelPort)
             let client = VNCConnection(host: target.host, port: target.port)
             client.setViewOnly(viewOnly)
+            client.setPrefetch(vncPrefetch)
             vnc = client
             let meter = VNCTelemetry()
             telemetry = meter
@@ -314,7 +318,10 @@ final class DesktopFrameDelivery: @unchecked Sendable {
         guard w > 0, h > 0, data.count == w * h * 4, let provider = CGDataProvider(data: data as CFData) else { return }
         if !connected, entry.recordKind == .vnc { reconnect.didReceiveFrame() }
         image = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue)), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
-        starting = false; connected = true; status = "\(entry.recordKind?.title ?? "") · \(w) × \(h)"
+        if starting { starting = false }
+        if !connected { connected = true }
+        let label = "\(entry.recordKind?.title ?? "") · \(w) × \(h)"
+        if status != label { status = label }
     }
     private func clearVNCFrame() {
         activeVNCCanvas?.releaseVNCInput()

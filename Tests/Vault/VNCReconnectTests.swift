@@ -49,6 +49,7 @@ final class VNCReconnectTests: XCTestCase {
         let session = try XCTUnwrap(page.desktop)
         defer { print("Local RFB: \(clients.count) connections · \(session.status)"); page.stop() }
         session.setViewOnly(true)
+        session.vncPrefetch = false
         session.vncScale = .percent150
         page.start()
         try await waitFor("first frame") { session.image?.width == 1 }
@@ -56,6 +57,7 @@ final class VNCReconnectTests: XCTestCase {
         try await waitFor("disconnected") { !session.connected && session.starting && session.image == nil }
         try await waitFor("recovered frame") { session.connected && session.image?.width == 2 }
         XCTAssertTrue(session.viewOnly)
+        XCTAssertFalse(session.vncPrefetch)
         XCTAssertEqual(session.vncScale, .percent150)
         clients[1].cancel()
         try await waitFor("waiting for second retry") { !session.connected && session.starting }

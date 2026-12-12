@@ -301,7 +301,37 @@ def vnc_benchmark(connection, count, phases):
             request_time = time.monotonic()
 
 
-def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False, benchmark_count=0, phases=(1,)):
+def vnc_prefetch_fixture(connection, send, kind):
+    connection.settimeout(3)
+    if kind == "invalid":
+        send(struct.pack("!BBHHHHHi", 0, 0, 1, 0, 0, 513, 0, -131069))
+        assert connection.recv(1) == b""
+        return
+    identity = b"fixture (LibVNCServer 0.9.15)\0" if kind == "lib" else b"fixture\0"
+    info = struct.pack("!HHHHi", 0, 0, len(identity), 0, -131069) + identity
+    # A standalone identity cannot satisfy the first full update request.
+    if kind == "other":
+        send(struct.pack("!BBH", 0, 0, 1) + info)
+        vnc_request(connection, 64, 64, incremental=False)
+    # Stored DEFLATE blocks keep every frame larger than 8 KiB.
+    compressor = zlib.compressobj(0)
+    for i in range(6):
+        if i == 4:
+            time.sleep(0.09)
+        prefix = info if i == 0 and kind == "lib" else b""
+        payload = compressor.compress(b"\0" + bytes([i, 1, 2]) * 4096) + compressor.flush(zlib.Z_SYNC_FLUSH)
+        rect = struct.pack("!HHHHi", 0, 0, 64, 64, 16)
+        send(struct.pack("!BBH", 0, 0, 2 if prefix else 1) + prefix + rect)
+        vnc_request(connection, 64, 64, incremental=True)
+        send(struct.pack("!I", len(payload)) + payload)
+        if i == 4 and kind == "lib":
+            vnc_request(connection, 64, 64, incremental=True)
+        if i >= 4:
+            # Only one request in the idle gap. On frame six the client switches it off.
+            assert not select.select([connection], [], [], 0.13)[0]
+
+
+def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False, benchmark_count=0, phases=(1,), prefetch=None):
     try:
         from cryptography.hazmat.primitives.ciphers import Cipher, modes
         from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
@@ -326,11 +356,16 @@ def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False, benchma
             assert exact(connection, 1) == b"\1"
             pixel_format = bytes([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
             width, height = (1920, 480) if benchmark_count else (2, 2)
+            if prefetch:
+                width = height = 64
             send(struct.pack("!HH", width, height) + pixel_format + struct.pack("!I", 7) + b"fixture")
             assert exact(connection, 20) == b"\0" * 4 + pixel_format
-            assert exact(connection, 4) == struct.pack("!BBH", 2, 0, 4)
-            assert struct.unpack("!4i", exact(connection, 16)) == (16, 1, 0, -223)
+            assert exact(connection, 4) == struct.pack("!BBH", 2, 0, 5)
+            assert struct.unpack("!5i", exact(connection, 20)) == (16, 1, 0, -223, -131069)
             vnc_request(connection, width, height, incremental=False)
+            if prefetch:
+                vnc_prefetch_fixture(connection, send, prefetch)
+                return
             if benchmark_count:
                 vnc_benchmark(connection, benchmark_count, phases)
                 return
@@ -470,6 +505,8 @@ def run_vnc_tests(checks):
     run_loopback(checks, "--vnc", vnc_fixture)
     run_loopback(checks, "--vnc-zrle", partial(vnc_fixture, zrle=True))
     run_loopback(checks, "--vnc-oversized-clipboard", partial(vnc_fixture, oversized_clipboard=True))
+    for kind in ("lib", "other", "invalid"):
+        run_loopback(checks, "--vnc-prefetch", partial(vnc_fixture, prefetch=kind), kind)
 
 
 def main():

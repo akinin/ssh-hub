@@ -2,6 +2,27 @@ import XCTest
 @testable import SSHHub
 
 final class VNCProtocolTests: XCTestCase {
+    func testPrefetchOnlyAfterSustainedWaitBoundZrleFrames() {
+        var window = VNCRequestWindow()
+        func next(wait: UInt64 = 80, transfer: UInt64 = 5, bytes: UInt64 = 100_000, zrle: Bool = true) -> Bool {
+            let start = wait * 1_000_000
+            let cost = VNCFrameTiming(waitingSince: 0, started: start, requested: start,
+                                      completed: start + transfer * 1_000_000, decoding: 0, rectangles: 3)
+            return window.record(cost, bytes: bytes, zrle: zrle)
+        }
+        for _ in 1...4 { XCTAssertFalse(next()) }
+        XCTAssertTrue(next())
+        XCTAssertFalse(next(wait: 10))
+        XCTAssertFalse(next(transfer: 40))
+        for _ in 1...4 { XCTAssertFalse(next()) }
+        XCTAssertFalse(next(bytes: 120))
+        for _ in 1...4 { XCTAssertFalse(next()) }
+        XCTAssertFalse(next(zrle: false))
+        for _ in 1...4 { XCTAssertFalse(next()) }
+        XCTAssertFalse(next(wait: 900))
+        XCTAssertFalse(next())
+    }
+
     func testFrameTimingsSeparateWaitingFromReceivingAndDecoding() {
         var meter = VNCStatisticsMeter()
         let timing = VNCFrameTiming(waitingSince: 45_000_000, started: 85_000_000,

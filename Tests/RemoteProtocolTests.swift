@@ -133,10 +133,40 @@ private final class VNCBenchmark: @unchecked Sendable {
     }
 }
 
+private final class PrefetchCheck: @unchecked Sendable {
+    // Both callbacks and the final check run in sequence in the receive loop.
+    var frames = 0
+    var latest: VNCStatistics?
+}
+
 @main struct RemoteProtocolTests {
     static func check(_ value: Bool, _ label: String) { if !value { fatalError(label) } }
     static func main() async throws {
         let args = CommandLine.arguments
+        if args.count > 1, args[1] == "--vnc-prefetch" {
+            let client = VNCConnection(host: "127.0.0.1", port: UInt16(args[2])!)
+            client.setViewOnly(true)
+            let state = PrefetchCheck()
+            do {
+                try await client.run(password: "fixture-secret", statistics: { sample in
+                    if let frame = sample.lastFrame {
+                        check(frame.rectangles == 1, "Server identity counted as a pixel rectangle")
+                        state.latest = sample
+                        if state.frames == 6 { client.setPrefetch(false) }
+                    }
+                }) { w, h, pixels in
+                    check(w == 64 && h == 64 && pixels[0] == state.frames, "Unexpected prefetched frame")
+                    state.frames += 1
+                }
+            } catch VNCTransportError.connectionClosed {
+                check(args[3] != "invalid" && state.frames == 6, "Missing VNC frames")
+                check(state.latest?.prefetchedRequests == (args[3] == "lib" ? 1 : nil), "Unexpected prefetch count")
+            } catch ConfigError.message(let message) {
+                check(args[3] == "invalid" && message.contains("ServerIdentity"), "Unexpected VNC error")
+            }
+            print("PASS VNC prefetch", args[3])
+            return
+        }
         if args.count > 1, args[1] == "--vnc-benchmark" {
             let client = VNCConnection(host: "127.0.0.1", port: UInt16(args[2])!)
             let benchmark = VNCBenchmark()

@@ -39,10 +39,96 @@ struct VNCStatistics: Sendable {
     let bytesPerSecond: Double
     let receivedBytes: UInt64
     var lastFrame: VNCFrameTiming?
+    var prefetchedRequests: UInt64?
 }
 
 enum VNCFrameEncoding: String, CaseIterable {
     case zrle = "ZRLE", copyRect = "CopyRect", raw = "Raw"
+}
+
+// LibVNCServer merges pending requests for the same area. Other servers can
+// queue them individually, so keep the one-request path unless identified.
+struct VNCRequestWindow {
+    private var movingFrames = 0
+    mutating func record(_ timing: VNCFrameTiming, bytes: UInt64, zrle: Bool) -> Bool {
+        let transfer = timing.receiveMS + timing.decodeMS
+        guard zrle, bytes >= 8192, timing.waitMS < 300, transfer < 35 else {
+            movingFrames = 0
+            return false
+        }
+        movingFrames = min(movingFrames + 1, 5)
+        return movingFrames >= 5 && timing.waitMS >= 35
+    }
+}
+
+private final class VNCUpdateRequests: @unchecked Sendable {
+    private let lock = NSLock()
+    private let stream: TCPByteStream
+    private var window = VNCRequestWindow()
+    private var pending: Task<Void, Never>?
+    private var generation: UInt64 = 0
+    private var stopped = false
+    private var enabled = true
+    private var sentAhead: UInt64 = 0
+
+    init(_ stream: TCPByteStream) { self.stream = stream }
+
+    var count: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return sentAhead
+    }
+
+    func setEnabled(_ value: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        enabled = value
+        if !value {
+            cancelPending()
+            window = VNCRequestWindow()
+        }
+    }
+
+    func beganUpdate() {
+        lock.lock(); defer { lock.unlock() }
+        cancelPending()
+    }
+
+    func send(_ message: Data, incremental: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped else { return }
+        if !incremental { window = VNCRequestWindow() }
+        stream.send(message)
+    }
+
+    func completed(_ timing: VNCFrameTiming, bytes: UInt64, zrle: Bool, message: Data) {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped, enabled, window.record(timing, bytes: bytes, zrle: zrle) else { return }
+        // One additional incremental request at most, never a repeating timer.
+        // Cancel as soon as the next update starts, including DesktopSize.
+        let token = generation
+        pending = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+            self?.advance(message, token: token)
+        }
+    }
+
+    private func advance(_ message: Data, token: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped, enabled, token == generation else { return }
+        sentAhead += 1
+        stream.send(message)
+    }
+
+    private func cancelPending() {
+        generation &+= 1
+        pending?.cancel()
+        pending = nil
+    }
+
+    func stop() {
+        lock.lock(); defer { lock.unlock() }
+        stopped = true
+        cancelPending()
+    }
 }
 
 // Keep only one second of counters in 100 ms buckets, independent of the number of reads.
@@ -53,7 +139,7 @@ struct VNCStatisticsMeter {
         var frames = 0
     }
     private var buckets: [Bucket] = []
-    private var receivedBytes: UInt64 = 0
+    private(set) var receivedBytes: UInt64 = 0
     private var encoding = "—"
     private var lastFrame: VNCFrameTiming?
 
@@ -208,8 +294,9 @@ enum DesktopWire {
         (1...3840).contains(width) && (1...2160).contains(height)
     }
 
+    static let serverIdentity = Int32(bitPattern: 0xfffe0003)
     static func setEncodings(zrle: Bool) -> Data {
-        let encodings: [Int32] = zrle ? [16, 1, 0, -223] : [1, 0, -223]
+        let encodings: [Int32] = zrle ? [16, 1, 0, -223, serverIdentity] : [1, 0, -223]
         var message = Data([2, 0]) + be16(encodings.count)
         for encoding in encodings { message.append(be32(UInt32(bitPattern: encoding))) }
         return message
@@ -232,16 +319,21 @@ enum DesktopWire {
 }
 final class VNCConnection: @unchecked Sendable {
     private let stream: TCPByteStream
+    private let requests: VNCUpdateRequests
     private var width = 0, height = 0
     private let inputLock = NSLock()
     private var viewOnly = false
-    init(host: String, port: UInt16) { stream = TCPByteStream(host: host, port: port) }
+    func setPrefetch(_ enabled: Bool) { requests.setEnabled(enabled) }
+    init(host: String, port: UInt16) {
+        stream = TCPByteStream(host: host, port: port)
+        requests = VNCUpdateRequests(stream)
+    }
     func run(password: String,
              statistics: @escaping @Sendable (VNCStatistics) -> Void = { _ in },
              clipboard: @escaping @Sendable (String) -> Void = { _ in },
              clipboardUTF8: Bool = false,
              frame: @escaping @Sendable (Int, Int, Data) -> Void) async throws {
-        defer { stream.close() }
+        defer { stop() }
         try await stream.start()
         let banner = try await stream.read(12)
         guard let version = String(data: banner, encoding: .ascii), version.hasPrefix("RFB 003.") else { throw ConfigError.message("Сервер не поддерживает RFB 3.x.") }
@@ -265,6 +357,7 @@ final class VNCConnection: @unchecked Sendable {
         try validateDimensions(width, height)
         // BGRX32. ZRLE uses 3-byte BGR pixels and one dictionary for the entire connection.
         let zrle = VNCZRLEDecoder()
+        var libVNCServer: Bool?
         stream.send(Data([0,0,0,0, 32,24,0,1, 0,255,0,255,0,255,16,8,0,0,0,0]))
         stream.send(DesktopWire.setEncodings(zrle: zrle != nil))
         var pixels = Data(count: width * height * 4)
@@ -272,11 +365,15 @@ final class VNCConnection: @unchecked Sendable {
         request(incremental: false)
         var waitingSince = DispatchTime.now().uptimeNanoseconds
         while !Task.isCancelled {
+            let initialBytes = stream.meter.receivedBytes
             let type = try await stream.read(1)[0]
             var encodings = Set<VNCFrameEncoding>()
             var timing: VNCFrameTiming?
             if type == 0 {
                 let started = DispatchTime.now().uptimeNanoseconds
+                requests.beganUpdate()
+                var resized = false
+                var pixelCount = 0
                 var requested = started
                 var decoding: UInt64 = 0
                 let update = try await stream.read(3), count = DesktopWire.u16(update, 1)
@@ -284,9 +381,19 @@ final class VNCConnection: @unchecked Sendable {
                 for index in 0..<count {
                     let rect = try await stream.read(12)
                     let x = DesktopWire.u16(rect), y = DesktopWire.u16(rect, 2), w = DesktopWire.u16(rect, 4), h = DesktopWire.u16(rect, 6), encoding = Int32(bitPattern: DesktopWire.u32(rect, 8))
+                    if encoding == DesktopWire.serverIdentity {
+                        guard zrle != nil, libVNCServer == nil, x == 0, y == 0, h == 0, (1...512).contains(w) else {
+                            throw ConfigError.message("VNC: некорректный ответ ServerIdentity.")
+                        }
+                        let identity = try await stream.read(w)
+                        // This hint is only for scheduling. Never display or store remote text.
+                        libVNCServer = identity.last == 0 && identity.range(of: Data("(LibVNCServer ".utf8)) != nil
+                        continue
+                    }
                     if encoding == -223 {
                         guard index == count - 1 else { throw ConfigError.message("VNC: смена размера должна завершать обновление.") }
                         try resize(width: w, height: h, pixels: &pixels)
+                        resized = true
                         needsFullFrame = true
                         encodings.removeAll()
                         // A resize at the end of a mixed update supersedes the
@@ -302,7 +409,8 @@ final class VNCConnection: @unchecked Sendable {
                     // Send once at the first pixel header. Waiting for the last
                     // header serializes the round trip with most of a fragmented
                     // update, especially when the first rectangle is large.
-                    if index == 0 {
+                    pixelCount += 1
+                    if pixelCount == 1 {
                         request(incremental: true)
                         requested = DispatchTime.now().uptimeNanoseconds
                     }
@@ -352,20 +460,29 @@ final class VNCConnection: @unchecked Sendable {
                     }
                 }
                 if !encodings.isEmpty {
-                    timing = VNCFrameTiming(waitingSince: waitingSince, started: started, requested: requested,
-                                            completed: DispatchTime.now().uptimeNanoseconds,
-                                            decoding: decoding, rectangles: count)
+                    let cost = VNCFrameTiming(waitingSince: waitingSince, started: started, requested: requested,
+                                              completed: DispatchTime.now().uptimeNanoseconds,
+                                              decoding: decoding, rectangles: pixelCount)
+                    timing = cost
+                    if libVNCServer == true {
+                        requests.completed(cost, bytes: stream.meter.receivedBytes - initialBytes,
+                                           zrle: encodings.contains(.zrle), message: updateRequest(incremental: true))
+                    }
                     frame(width, height, pixels)
                     needsFullFrame = false
+                } else if !resized {
+                    // Empty or metadata-only responses carry no pixels.
+                    request(incremental: !needsFullFrame)
                 }
-                if count == 0 { request(incremental: !needsFullFrame) }
                 waitingSince = DispatchTime.now().uptimeNanoseconds
             } else if type == 3 {
                 let header = try await stream.read(7), count = DesktopWire.u32(header, 3)
                 guard count <= DesktopWire.clipboardLimit else { throw ConfigError.message("Слишком большой буфер обмена VNC.") }
                 clipboard(DesktopWire.serverCutText(try await stream.read(Int(count)), utf8: clipboardUTF8))
             } else if type != 2 { throw ConfigError.message("VNC: неизвестное сообщение \(type).") }
-            statistics(stream.meter.sample(encodings: encodings, timing: timing))
+            var sample = stream.meter.sample(encodings: encodings, timing: timing)
+            if libVNCServer == true { sample.prefetchedRequests = requests.count }
+            statistics(sample)
         }
     }
     private func validateDimensions(_ w: Int, _ h: Int) throws {
@@ -390,7 +507,12 @@ final class VNCConnection: @unchecked Sendable {
         pixels = resized
     }
 
-    private func request(incremental: Bool) { stream.send(Data([3, incremental ? 1 : 0]) + DesktopWire.be16(0) + DesktopWire.be16(0) + DesktopWire.be16(width) + DesktopWire.be16(height)) }
+    private func updateRequest(incremental: Bool) -> Data {
+        Data([3, incremental ? 1 : 0, 0, 0, 0, 0]) + DesktopWire.be16(width) + DesktopWire.be16(height)
+    }
+    private func request(incremental: Bool) {
+        requests.send(updateRequest(incremental: incremental), incremental: incremental)
+    }
     func setViewOnly(_ value: Bool) {
         inputLock.lock(); defer { inputLock.unlock() }
         viewOnly = value
@@ -411,5 +533,5 @@ final class VNCConnection: @unchecked Sendable {
             throw ConfigError.message("В режиме просмотра отправка текста по VNC отключена.")
         }
     }
-    func stop() { stream.close() }
+    func stop() { requests.stop(); stream.close() }
 }
