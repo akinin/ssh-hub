@@ -5,11 +5,14 @@ final class VNCProtocolTests: XCTestCase {
     func testFrameTimingsSeparateWaitingFromReceivingAndDecoding() {
         var meter = VNCStatisticsMeter()
         let timing = VNCFrameTiming(waitingSince: 45_000_000, started: 85_000_000,
-                                    completed: 132_500_000, decoding: 2_500_000)
+                                    requested: 85_250_000, completed: 132_500_000,
+                                    decoding: 2_500_000, rectangles: 30)
         let frame = meter.sample(encodings: [.zrle, .copyRect], timing: timing, at: 132_500_000)
         XCTAssertEqual(frame.lastFrame?.waitMS, 40)
         XCTAssertEqual(frame.lastFrame?.receiveMS, 45)
         XCTAssertEqual(frame.lastFrame?.decodeMS, 2.5)
+        XCTAssertEqual(frame.lastFrame?.rectangles, 30)
+        XCTAssertEqual(frame.lastFrame?.requestDelayMS, 0.25)
         let clipboard = meter.sample(encodings: [], at: 140_000_000)
         XCTAssertEqual(clipboard.lastFrame?.decodeMS, 2.5)
         XCTAssertEqual(clipboard.framesPerSecond, 1)

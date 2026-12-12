@@ -98,6 +98,9 @@ struct VNCControls: View {
                             if let timing = sample.lastFrame {
                                 Divider()
                                 Text("Последнее обновление").font(.subheadline.bold())
+                                LabeledContent("Участков экрана", value: String(timing.rectangles))
+                                LabeledContent("До следующего запроса", value: milliseconds(timing.requestDelayMS))
+                                    .help("Время от начала приёма обновления до отправки следующего запроса. Входит во время приёма.")
                                 LabeledContent("Ожидание", value: milliseconds(timing.waitMS))
                                 LabeledContent("Приём данных", value: milliseconds(timing.receiveMS))
                                 LabeledContent("Декодирование", value: milliseconds(timing.decodeMS))

@@ -20,11 +20,16 @@ struct VNCFrameTiming: Sendable {
     let waitMS: Double
     let receiveMS: Double
     let decodeMS: Double
+    let rectangles: Int
+    let requestDelayMS: Double
 
-    init(waitingSince: UInt64, started: UInt64, completed: UInt64, decoding: UInt64) {
+    init(waitingSince: UInt64, started: UInt64, requested: UInt64, completed: UInt64,
+         decoding: UInt64, rectangles: Int) {
         waitMS = Double(started - waitingSince) / 1_000_000
         receiveMS = Double(completed - started - decoding) / 1_000_000
         decodeMS = Double(decoding) / 1_000_000
+        self.rectangles = rectangles
+        requestDelayMS = Double(requested - started) / 1_000_000
     }
 }
 
@@ -257,7 +262,7 @@ final class VNCConnection: @unchecked Sendable {
         stream.send(Data([1]))
         let initial = try await stream.read(24); width = DesktopWire.u16(initial); height = DesktopWire.u16(initial, 2)
         let nameLength = DesktopWire.u32(initial, 20); guard nameLength <= 1_000_000 else { throw ConfigError.message("Недопустимое имя VNC-сервера.") }; _ = try await stream.read(Int(nameLength))
-        try dimensions()
+        try validateDimensions(width, height)
         // BGRX32. ZRLE uses 3-byte BGR pixels and one dictionary for the entire connection.
         let zrle = VNCZRLEDecoder()
         stream.send(Data([0,0,0,0, 32,24,0,1, 0,255,0,255,0,255,16,8,0,0,0,0]))
@@ -272,6 +277,7 @@ final class VNCConnection: @unchecked Sendable {
             var timing: VNCFrameTiming?
             if type == 0 {
                 let started = DispatchTime.now().uptimeNanoseconds
+                var requested = started
                 var decoding: UInt64 = 0
                 let update = try await stream.read(3), count = DesktopWire.u16(update, 1)
                 guard count <= 4096 else { throw ConfigError.message("Слишком много прямоугольников VNC.") }
@@ -280,11 +286,12 @@ final class VNCConnection: @unchecked Sendable {
                     let x = DesktopWire.u16(rect), y = DesktopWire.u16(rect, 2), w = DesktopWire.u16(rect, 4), h = DesktopWire.u16(rect, 6), encoding = Int32(bitPattern: DesktopWire.u32(rect, 8))
                     if encoding == -223 {
                         guard index == count - 1 else { throw ConfigError.message("VNC: смена размера должна завершать обновление.") }
-                        width = w; height = h
-                        try dimensions()
-                        pixels = Data(count: width * height * 4)
+                        try resize(width: w, height: h, pixels: &pixels)
                         needsFullFrame = true
                         encodings.removeAll()
+                        // A resize at the end of a mixed update supersedes the
+                        // in-flight incremental request. A single response can
+                        // satisfy both requests (RFC 6143 §§3, 7.8.2).
                         request(incremental: false)
                         continue
                     }
@@ -292,10 +299,13 @@ final class VNCConnection: @unchecked Sendable {
                     guard encoding == 0 || encoding == 1 || (encoding == 16 && zrle != nil) else {
                         throw ConfigError.message("VNC: сервер прислал несогласованное кодирование \(encoding).")
                     }
-                    // DesktopSize can only occur last (RFC 6143 §7.8.2). Once
-                    // this header is known, overlap the next request with the
-                    // remaining payload and decoding. Keep one request in flight.
-                    if index == count - 1 { request(incremental: true) }
+                    // Send once at the first pixel header. Waiting for the last
+                    // header serializes the round trip with most of a fragmented
+                    // update, especially when the first rectangle is large.
+                    if index == 0 {
+                        request(incremental: true)
+                        requested = DispatchTime.now().uptimeNanoseconds
+                    }
                     if encoding == 16, let zrle {
                         let length = Int(DesktopWire.u32(try await stream.read(4)))
                         guard length > 0, length <= VNCZRLEDecoder.compressedLimit(width: w, height: h) else {
@@ -342,8 +352,9 @@ final class VNCConnection: @unchecked Sendable {
                     }
                 }
                 if !encodings.isEmpty {
-                    timing = VNCFrameTiming(waitingSince: waitingSince, started: started,
-                                            completed: DispatchTime.now().uptimeNanoseconds, decoding: decoding)
+                    timing = VNCFrameTiming(waitingSince: waitingSince, started: started, requested: requested,
+                                            completed: DispatchTime.now().uptimeNanoseconds,
+                                            decoding: decoding, rectangles: count)
                     frame(width, height, pixels)
                     needsFullFrame = false
                 }
@@ -357,7 +368,28 @@ final class VNCConnection: @unchecked Sendable {
             statistics(stream.meter.sample(encodings: encodings, timing: timing))
         }
     }
-    private func dimensions() throws { guard DesktopWire.validSize(width: width, height: height) else { throw ConfigError.message("VNC: поддерживается экран до 3840 × 2160.") } }
+    private func validateDimensions(_ w: Int, _ h: Int) throws {
+        guard DesktopWire.validSize(width: w, height: h) else {
+            throw ConfigError.message("VNC: поддерживается экран до 3840 × 2160.")
+        }
+    }
+
+    private func resize(width newWidth: Int, height newHeight: Int, pixels: inout Data) throws {
+        try validateDimensions(newWidth, newHeight)
+        guard width != newWidth || height != newHeight else { return }
+        // Keep the overlapping part until the full refresh arrives. The server
+        // may answer the earlier request with a partial update or CopyRect.
+        var resized = Data(count: newWidth * newHeight * 4)
+        let rowBytes = min(width, newWidth) * 4
+        for row in 0..<min(height, newHeight) {
+            let old = row * width * 4, new = row * newWidth * 4
+            resized.replaceSubrange(new..<(new + rowBytes), with: pixels[old..<(old + rowBytes)])
+        }
+        width = newWidth
+        height = newHeight
+        pixels = resized
+    }
+
     private func request(incremental: Bool) { stream.send(Data([3, incremental ? 1 : 0]) + DesktopWire.be16(0) + DesktopWire.be16(0) + DesktopWire.be16(width) + DesktopWire.be16(height)) }
     func setViewOnly(_ value: Bool) {
         inputLock.lock(); defer { inputLock.unlock() }

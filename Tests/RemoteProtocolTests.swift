@@ -15,8 +15,13 @@ final class FrameCheck: @unchecked Sendable {
         var frames = [(width: 2, height: 2, pixels: Data(a + b + c + d))]
         if zrle {
             frames.append((2, 2, Data(d + [255, 128, 64, 0] + c + a)))
-            // DesktopSize must not publish a blank or stale frame. The new
-            // screen has two tiles, then overlapping horizontal and vertical moves.
+            // A partial response to the outstanding request follows DesktopSize.
+            var resized = Data(count: 65 * 4 * 4)
+            resized.replaceSubrange(0..<8, with: a + [255, 128, 64, 0])
+            resized.replaceSubrange(260..<268, with: c + a)
+            resized.replaceSubrange((resized.count - 4)..<resized.count, with: a)
+            frames.append((65, 4, resized))
+            // The full response has two tiles, then overlapping moves.
             func row(_ color: [UInt8], _ edge: [UInt8]) -> [[UInt8]] {
                 Array(repeating: color, count: 64) + [edge]
             }
@@ -73,9 +78,13 @@ final class FrameCheck: @unchecked Sendable {
         }
         if zrle {
             guard samples.map(\.encoding) == ["ZRLE", "ZRLE + CopyRect + Raw", "ZRLE + CopyRect + Raw",
-                                              "ZRLE", "CopyRect", "CopyRect", "CopyRect", "CopyRect",
+                                              "CopyRect", "ZRLE", "CopyRect", "CopyRect", "CopyRect", "CopyRect",
                                               "ZRLE", "ZRLE", "ZRLE"] else {
                 fatalError("Unexpected VNC encoding history")
+            }
+            guard samples[0].lastFrame?.rectangles == 2, samples[1].lastFrame?.rectangles == 3,
+                  samples[2].lastFrame?.rectangles == 3, samples[3].lastFrame?.rectangles == 1 else {
+                fatalError("VNC rectangle counter must only change on completed pixel updates")
             }
             let total = samples[samples.count - 3].receivedBytes
             let report = "Принято байт\n\(total)"
@@ -96,27 +105,31 @@ final class FrameCheck: @unchecked Sendable {
 
 private final class VNCBenchmark: @unchecked Sendable {
     private let lock = NSLock()
-    private var start: TimeInterval = 0, end: TimeInterval = 0
-    private var count = 0
+    private var times: [TimeInterval] = []
     // Keep the last frame alive, like the displayed image in DesktopSession.
     private var previous = Data()
 
     func record(_ width: Int, _ height: Int, _ pixels: Data) {
         lock.lock(); defer { lock.unlock() }
+        let count = times.count
         guard width == 1920, height == 480, pixels.count == width * height * 4,
-              Int(pixels[0]) == count, count == 0 || Int(previous[0]) == count - 1 else {
+              Int(pixels[0]) == count % 32, count == 0 || Int(previous[0]) == (count - 1) % 32 else {
             fatalError("Missing, mutated or out-of-order VNC benchmark frame")
         }
         previous = pixels
-        end = ProcessInfo.processInfo.systemUptime
-        if count == 0 { start = end }
-        count += 1
+        times.append(ProcessInfo.processInfo.systemUptime)
     }
 
-    func report(expected: Int) {
+    func report(expected: Int, phases: [Int]) {
         lock.lock(); defer { lock.unlock() }
-        guard count == expected, count > 1, end > start else { fatalError("Incomplete VNC benchmark") }
-        print(String(format: "Decoded %d full 1920×480 ZRLE frames: %.2f FPS", count, Double(count - 1) / (end - start)))
+        guard expected > 1, times.count == expected * phases.count else { fatalError("Incomplete VNC benchmark") }
+        for (index, rects) in phases.enumerated() {
+            let first = index * expected
+            let duration = times[first + expected - 1] - times[first]
+            guard duration > 0 else { fatalError("Invalid benchmark duration") }
+            print(String(format: "Decoded %d full 1920×480 ZRLE frames (%d rects/frame): %.2f FPS",
+                         expected, rects, Double(expected - 1) / duration))
+        }
     }
 }
 
@@ -130,7 +143,7 @@ private final class VNCBenchmark: @unchecked Sendable {
             do {
                 try await client.run(password: "fixture-secret") { benchmark.record($0, $1, $2) }
             } catch VNCTransportError.connectionClosed { }
-            benchmark.report(expected: Int(args[3])!)
+            benchmark.report(expected: Int(args[3])!, phases: args.count > 4 ? args.dropFirst(4).map { Int($0)! } : [1])
             return
         }
         if args.count > 1, args[1] == "--vnc-oversized-clipboard" {

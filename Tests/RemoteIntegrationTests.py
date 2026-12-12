@@ -171,22 +171,23 @@ def vnc_request(connection, width, height, incremental):
 
 
 def vnc_update(connection, send, width, height, *rectangles):
-    # Withhold the final rectangle's payload until the client requests the next
-    # update. This tests ordering directly, without assumptions about CPU speed.
-    prefix = struct.pack("!BBH", 0, 0, len(rectangles)) + b"".join(rectangles[:-1])
-    last = rectangles[-1]
-    send(prefix + last[:12])
-    resize = struct.unpack_from("!i", last, 8)[0] == -223
-    vnc_request(connection, width, height, incremental=not resize)
-    if not resize:
-        send(last[12:])
+    # Even on a fragmented screen, wait for the next request before sending
+    # the first payload. No wall-clock threshold is needed for this assertion.
+    first = rectangles[0]
+    send(struct.pack("!BBH", 0, 0, len(rectangles)) + first[:12])
+    if struct.unpack_from("!i", first, 8)[0] != -223:
+        vnc_request(connection, width, height, incremental=True)
+        send(first[12:] + b"".join(rectangles[1:]))
+    if struct.unpack_from("!i", rectangles[-1], 8)[0] == -223:
+        new_width, new_height = struct.unpack_from("!HH", rectangles[-1], 4)
+        vnc_request(connection, new_width, new_height, incremental=False)
 
 
-def vnc_gradient():
+def vnc_gradient(x_start=0, width=1920):
     # Raw CPIXEL tiles with a horizontal gradient and 8-row bands.
     tiles = bytearray()
     for top in range(0, 480, 64):
-        for left in range(0, 1920, 64):
+        for left in range(x_start, x_start + width, 64):
             tiles.append(0)
             for y in range(top, min(top + 64, 480), 8):
                 row = b"".join(struct.pack("<HB", x, y // 8) for x in range(left, left + 64))
@@ -213,9 +214,11 @@ def vnc_zrle_updates(connection, send):
     raw = struct.pack("!HHHHi", 1, 0, 1, 1, 0) + bytes([255, 128, 64, 0])
     update(2, 2, copy, raw, zrle(1, 1, 1, 1, b"\x01" + a))
 
-    # An update ending in DesktopSize must request only the new full screen
-    # even when an earlier rectangle contained pixels at the old resolution.
-    update(65, 4, zrle(0, 0, 1, 2, left), struct.pack("!HHHHi", 0, 0, 65, 4, -223))
+    # An early request for 2x2 is superseded by a full refresh for 65x4.
+    # A partial response can arrive before that refresh. Its CopyRect source
+    # must still refer to the preserved upper left of the old framebuffer.
+    update(2, 2, zrle(0, 0, 1, 2, left), struct.pack("!HHHHi", 0, 0, 65, 4, -223))
+    update(65, 4, struct.pack("!HHHHiHH", 64, 3, 1, 1, 1, 1, 1))
     # Four 64-pixel runs and a short edge tile. Each row has a distinct marker.
     runs = b"\x80" + b"".join(color + b"\x3f" for color in (a, c, b, d))
     update(65, 4, zrle(0, 0, 65, 4, runs + right + a + c))
@@ -230,7 +233,7 @@ def vnc_zrle_updates(connection, send):
 
     # Feed raw CPIXEL tiles through zlib so both wire and expanded data span many reads.
     width, height = 1920, 480
-    update(width, height, struct.pack("!HHHHi", 0, 0, width, height, -223))
+    update(65, 4, struct.pack("!HHHHi", 0, 0, width, height, -223))
     # A zero-rectangle response cannot satisfy the full request after resizing.
     send(b"\0\0\0\0")
     vnc_request(connection, width, height, incremental=False)
@@ -245,38 +248,60 @@ def vnc_clipboard(connection, text, reply):
     assert exact(connection, len(reply)) == reply
 
 
-def vnc_benchmark(connection, count):
-    # Pre-encode full frames so the measurement excludes Python compression.
+def vnc_benchmark(connection, count, phases):
+    # One continuous stream for all phases. Pre-encode the same screen in
+    # vertical strips, preserving 64-pixel tile boundaries and total area.
     compressor = zlib.compressobj()
-    tiles = vnc_gradient()
     payloads = []
-    for index in range(count):
-        tiles[1] = index
-        compressed = compressor.compress(tiles) + compressor.flush(zlib.Z_SYNC_FLUSH)
-        payloads.append(struct.pack("!I", len(compressed)) + compressed)
+    for strips in phases:
+        width = 1920 // strips
+        regions = [(x, vnc_gradient(x, width)) for x in range(0, 1920, width)]
+        for index in range(count):
+            # A full flush at each cycle boundary makes the second cycle
+            # replayable without retaining hundreds of MB or repeating a zlib header.
+            if index >= 64:
+                payloads.append(payloads[-32])
+                continue
+            packet = bytearray(struct.pack("!BBH", 0, 0, strips))
+            for x, tiles in regions:
+                tiles[1] = index % 32
+                reset = index % 32 == 31 and x + width == 1920
+                compressed = compressor.compress(tiles) + compressor.flush(
+                    zlib.Z_FULL_FLUSH if reset else zlib.Z_SYNC_FLUSH)
+                packet.extend(struct.pack("!HHHHiI", x, 0, width, 480, 16, len(compressed)))
+                packet.extend(compressed)
+            payloads.append(packet)
 
     # Model independent request turnaround and transfer time. Both serial
     # and pipelined clients can finish; only correctness, never FPS, is gated.
     print("Synthetic RFB loopback: 40 ms request turnaround + 45 ms payload delay", flush=True)
-    header = struct.pack("!BBHHHHHi", 0, 0, 1, 0, 0, 1920, 480, 16)
+    chunks = 10 if len(phases) > 1 else 1
     connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     request_time = time.monotonic()
     for payload in payloads:
         time.sleep(max(0, request_time + 0.040 - time.monotonic()))
-        connection.sendall(header)
-        due = time.monotonic() + 0.045
-        early = select.select([connection], [], [], 0.045)[0]
-        if early:
-            vnc_request(connection, 1920, 480, incremental=True)
-            request_time = time.monotonic()
-        time.sleep(max(0, due - time.monotonic()))
-        connection.sendall(payload)
+        # Send through the first rectangle header, then pace the rest of the
+        # frame. Count turnaround from the actual arrival of the next request.
+        connection.sendall(payload[:16])
+        start = time.monotonic()
+        early = False
+        offset = 16
+        for part in range(1, chunks + 1):
+            due = start + 0.045 * part / chunks
+            if not early and select.select([connection], [], [], max(0, due - time.monotonic()))[0]:
+                vnc_request(connection, 1920, 480, incremental=True)
+                request_time = time.monotonic()
+                early = True
+            time.sleep(max(0, due - time.monotonic()))
+            end = len(payload) * part // chunks
+            connection.sendall(memoryview(payload)[offset:end])
+            offset = end
         if not early:
             vnc_request(connection, 1920, 480, incremental=True)
             request_time = time.monotonic()
 
 
-def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False, benchmark_count=0):
+def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False, benchmark_count=0, phases=(1,)):
     try:
         from cryptography.hazmat.primitives.ciphers import Cipher, modes
         from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
@@ -307,7 +332,7 @@ def vnc_fixture(listener, errors, zrle=False, oversized_clipboard=False, benchma
             assert struct.unpack("!4i", exact(connection, 16)) == (16, 1, 0, -223)
             vnc_request(connection, width, height, incremental=False)
             if benchmark_count:
-                vnc_benchmark(connection, benchmark_count)
+                vnc_benchmark(connection, benchmark_count, phases)
                 return
             if oversized_clipboard:
                 # Reject the length before attempting to read any payload.
@@ -428,7 +453,7 @@ def rdp_case(helper, fixture, certificate, key, root, approve, nla=False, wrong_
                     process.wait()
 
 
-def run_loopback(checks, mode, fixture, *args):
+def run_loopback(checks, mode, fixture, *args, timeout=60):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -436,7 +461,7 @@ def run_loopback(checks, mode, fixture, *args):
         errors = []
         worker = threading.Thread(target=fixture, args=(listener, errors), daemon=True)
         worker.start()
-        run_checked([checks, mode, str(listener.getsockname()[1]), *args])
+        run_checked([checks, mode, str(listener.getsockname()[1]), *args], timeout=timeout)
         worker.join(timeout=5)
         assert not worker.is_alive() and not errors, errors
 
@@ -448,9 +473,11 @@ def run_vnc_tests(checks):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--vnc-benchmark":
-        count = 25
-        run_loopback(sys.argv[2], "--vnc-benchmark", partial(vnc_fixture, benchmark_count=count), str(count))
+    if len(sys.argv) == 3 and sys.argv[1] in ("--vnc-benchmark", "--vnc-sustained"):
+        sustained = sys.argv[1] == "--vnc-sustained"
+        count, phases = (512, (1, 30, 1)) if sustained else (25, (1,))
+        run_loopback(sys.argv[2], "--vnc-benchmark", partial(vnc_fixture, benchmark_count=count, phases=phases),
+                     str(count), *map(str, phases), timeout=300 if sustained else 60)
         return
     if len(sys.argv) == 3 and sys.argv[1] == "--vnc-only":
         run_vnc_tests(sys.argv[2])
